@@ -61,9 +61,17 @@ def get_chatgpt_auth_file(
     return os.path.abspath(os.path.expanduser(value))
 
 
+_file_authenticators: Final[dict[str, "Authenticator"]] = {}  # mutable-ok: populated at gateway startup
+
+
+def register_file_authenticator(authenticator: "Authenticator") -> None:
+    _file_authenticators[authenticator.auth_file] = authenticator
+    get_cached_authenticator.cache_clear()
+
+
 @lru_cache(maxsize=128)
 def get_cached_authenticator(auth_file: str) -> "Authenticator":
-    return Authenticator(auth_file=auth_file)
+    return _file_authenticators.get(auth_file) or Authenticator(auth_file=auth_file)
 
 
 def resolve_chatgpt_authenticator(
@@ -338,6 +346,13 @@ class Authenticator:
         }
 
     def _refresh_tokens(self, refresh_token: str) -> dict[str, str]:
+        refreshed: Final = self._request_refresh(refresh_token)
+        account_id: Final = self.get_account_id()
+        auth_data: Final = self._build_auth_record(refreshed)
+        self._write_auth_file({**auth_data, "account_id": account_id} if account_id else auth_data)
+        return refreshed
+
+    def _request_refresh(self, refresh_token: str) -> dict[str, str]:
         try:
             client: Final = get_httpx_client()
             resp: Final = client.post(
@@ -371,15 +386,11 @@ class Authenticator:
                 status_code=400,
             )
 
-        refreshed: Final = {
+        return {
             "access_token": access_token,
             "refresh_token": _optional_str(data.get("refresh_token")) or refresh_token,
             "id_token": id_token,
         }
-        account_id: Final = self.get_account_id()
-        auth_data: Final = self._build_auth_record(refreshed)
-        self._write_auth_file({**auth_data, "account_id": account_id} if account_id else auth_data)
-        return refreshed
 
     def _build_auth_record(self, tokens: dict[str, str]) -> JsonObject:
         access_token: Final = tokens.get("access_token")

@@ -1,0 +1,13 @@
+model_list: []
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  database_connection_pool_limit: 8
+  store_prompts_in_spend_logs: false
+  store_model_in_db: true
+router_settings:
+  num_retries: 0
+  timeout: 45
+litellm_settings:
+  telemetry: false
+  price_subscriptions_at_api_rates: true
