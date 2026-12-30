@@ -36,6 +36,7 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--user", default="litellm")
     parser.add_argument("--port", required=True, type=port)
     parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--usage-ledger", action="store_true")
     parser.add_argument("--migrate-only", action="store_true")
     parser.add_argument("--catalog-sources", type=Path)
     parser.add_argument("--desktop-default")
@@ -192,6 +193,11 @@ def main() -> None:
                 register_catalog(
                     app, args.catalog_sources, args.private, args.desktop_default, args.port, args.mock_reserve_port
                 )
+            if args.usage_ledger:
+                from litellm.proxy.common_utils.usage_cost import mount
+                from litellm.proxy.proxy_server import app
+
+                mount(app, os.environ["DATABASE_URL"])
     except (ValueError, OSError, psycopg.Error, subprocess.CalledProcessError):
         raise SystemExit("Local gateway preflight failed. Check database and private credentials.") from None
     from litellm.proxy.proxy_cli import run_server
