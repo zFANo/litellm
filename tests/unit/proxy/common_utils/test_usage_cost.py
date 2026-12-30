@@ -38,6 +38,15 @@ BASE: Final = Spend(
 )
 
 
+def test_independent_subscription_requires_matching_alias_and_deployment() -> None:
+    row: Final = replace(BASE, model_id="local-subscription-" + "a" * 24, model_group="test-sub-" + "a" * 12)
+    result: Final = entry(row, RATES, "fixture")
+    assert result[3] == "Subscription"
+    assert result[12] is not None and result[13:15] == (None, None)
+    for drift in (replace(row, provider="openai"), replace(row, model_group="test"), replace(row, model_id="other")):
+        assert entry(drift, RATES, "fixture")[14] == "Unknown deployment"
+
+
 @pytest.mark.parametrize(("prompt", "factor"), [(271999, 1), (272000, 1), (272001, 2)])
 def test_standard_counts_cached_written_and_reasoning_tokens_once(prompt: int, factor: int) -> None:
     result: Final = entry(replace(BASE, prompt=prompt), RATES, "fixture")

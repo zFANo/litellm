@@ -210,6 +210,7 @@ class SafeguardsEvaluator:
     timeout_seconds: float = CLASSIFIER_TIMEOUT_SECONDS
     system_prompt: str = CLASSIFIER_SYSTEM_PROMPT
     logging_kwargs: ProxySubCallLoggingKwargs = field(default_factory=ProxySubCallLoggingKwargs)
+    manual_on_outage: bool = False
 
     async def evaluate(self, tool_uses: Sequence[PendingToolUse]) -> Sequence[SafeguardResult]:
         complete: Final = tuple(use for use in tool_uses if isinstance(use, ToolUseUnderReview))
@@ -222,6 +223,13 @@ class SafeguardsEvaluator:
             "type": "available",
             "tool_uses": {use.id: _final_verdict(use, verdicts) for use in tool_uses},
         }
+        batch: Final = status["tool_uses"]
+        if (
+            self.manual_on_outage
+            and batch
+            and all(item["type"] == "unavailable" and item.get("reason") != "truncated" for item in batch.values())
+        ):
+            return _unsupported_results()
         return ({"type": DANGEROUS_TOOL_USE, "status": status},)
 
     async def _verdicts_for_caller(
@@ -407,6 +415,7 @@ def build_safeguards_evaluator(
         acompletion=router_acompletion if router_acompletion is not None else litellm.acompletion,
         caller_model_verdict=caller_verdict,
         system_prompt=read_classifier_system_prompt_setting(),
+        manual_on_outage=proxy_general_settings().get("safeguards_manual_on_outage") is True,
         logging_kwargs=logging_kwargs,
     )
 

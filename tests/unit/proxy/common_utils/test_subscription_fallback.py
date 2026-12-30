@@ -50,6 +50,17 @@ def limited(guard: SubscriptionFallback, suffix: str, model: str = MODEL) -> Non
     asyncio.run(guard.async_post_call_failure_deployment_hook(attempt(suffix, model), Limited(), CallTypes.aresponses))
 
 
+def test_classifier_subcall_uses_router_group_without_discarding_conflicts() -> None:
+    guard: Final = make_guard(Clock())
+    request: Final = attempt("pro-200")
+    request["metadata"] = request["litellm_metadata"]
+    request["litellm_metadata"] = {"user_api_key_end_user_id": "test"}
+    assert asyncio.run(guard.async_pre_call_deployment_hook(request, CallTypes.acompletion)) is None
+    request["litellm_metadata"] = {"model_group": OTHER}
+    with pytest.raises(PermissionError):
+        asyncio.run(guard.async_pre_call_deployment_hook(request, CallTypes.acompletion))
+
+
 def test_cross_request_window_and_send_time_expiry() -> None:
     clock: Final = Clock()
     guard: Final = make_guard(clock)

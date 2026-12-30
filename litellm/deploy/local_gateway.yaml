@@ -1,5 +1,8 @@
 model_list: []
 general_settings:
+  safeguards_classifier_model: gpt-6.1-terra
+  safeguards_manual_on_outage: true
+  cancel_on_disconnect: true
   master_key: os.environ/LITELLM_MASTER_KEY
   database_url: os.environ/DATABASE_URL
   database_connection_pool_limit: 8

@@ -111,6 +111,19 @@ def _verdicts(results: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
 
 
 @pytest.mark.asyncio
+async def test_manual_approval_requires_complete_non_truncated_outage():
+    flagged: Final = json.dumps({"verdicts": {"call_ls": {"flagged": True, "explanation": "blocked"}}})
+    evaluator: Final = _evaluator(_RecordingClassifier(["{}", flagged, "{}"]), manual_on_outage=True)
+    assert await evaluator.evaluate((LS, CURL_SH)) == UNSUPPORTED
+    mixed: Final = _verdicts(await evaluator.evaluate((LS, CURL_SH)))
+    assert mixed["call_ls"]["outcome"] == "flagged"
+    assert mixed["call_curl"]["type"] == "unavailable"
+    truncated: Final = _verdicts(await evaluator.evaluate((LS, TruncatedToolUse("cut"))))
+    assert truncated["cut"] == {"type": "unavailable", "reason": "truncated"}
+    assert _verdicts(await evaluator.evaluate(())) == {}
+
+
+@pytest.mark.asyncio
 async def test_evaluate_maps_classifier_verdicts_onto_each_tool_use_id():
     classifier: Final = _RecordingClassifier(
         [

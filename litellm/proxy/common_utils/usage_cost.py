@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -104,6 +105,9 @@ def prices() -> tuple[Mapping[str, object], str]:
 
 
 def route(row: Spend, model: str) -> str | None:
+    subscription: Final = re.fullmatch(r"local-subscription-([0-9a-f]{24})", row.model_id or "")
+    if row.provider == "chatgpt" and subscription and row.model_group == f"{model}-sub-{subscription[1][:12]}":
+        return "Subscription"
     for account in (200, 100):
         if row.provider == "chatgpt":
             if row.model_id == f"{PREFIX}{model}-pro-{account}" and row.model_group == model:

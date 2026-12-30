@@ -109,8 +109,10 @@ class SubscriptionFallback(CustomLogger):
         self, kwargs: dict[str, object], call_type: CallTypes | None
     ) -> dict[str, object] | None:
         identifier: Final = deployment_id(kwargs)
-        metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or as_str_mapping(kwargs.get("metadata")) or {}
-        group: Final = metadata.get("model_group")
+        # Classifier subcalls carry attribution in litellm_metadata and routing in metadata.
+        metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
+        routing: Final = as_str_mapping(kwargs.get("metadata")) or {}
+        group: Final = metadata.get("model_group", routing.get("model_group"))
         if not self.allowed(identifier, group, kwargs, call_type):
             # A rejected attempt can itself trigger the next order. Invalidate the
             # pair before returning control to the router on an identity mismatch.

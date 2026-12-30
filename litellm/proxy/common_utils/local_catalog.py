@@ -492,6 +492,9 @@ def register_catalog(
             request.headers.get("authorization", "").encode(), expected.encode()
         ):
             raise HTTPException(403, "Administrator required")
+        return await run_sync(apply)
+
+    async def run_sync(apply: bool) -> dict[str, object]:
         if lock.locked():
             raise HTTPException(409, "Catalog sync already running")
         async with lock:
@@ -508,3 +511,7 @@ def register_catalog(
                 raise HTTPException(409, str(exc)) from None
             except Exception:
                 raise HTTPException(503, "Cannot synchronize local catalog") from None
+
+    from litellm.proxy.common_utils import local_subscriptions
+
+    local_subscriptions.mount(app, dsn, private.absolute(), port, lock, run_sync)
