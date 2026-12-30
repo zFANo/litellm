@@ -9055,6 +9055,17 @@
   },
   "shell": {
     "nav": {
+      "compact": {
+        "overview": "总览",
+        "catalog": "模型与凭据",
+        "credentials": "订阅与 API 凭据",
+        "analytics": "使用分析",
+        "compare": "模型测试",
+        "monitoring": "运行监控",
+        "advanced": "高级设置",
+        "showFull": "切换到完整模式",
+        "showCompact": "切换到精简模式"
+      },
       "groups": {
         "aiGateway": "AI 网关",
         "observability": "可观测性",

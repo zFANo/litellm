@@ -1,5 +1,7 @@
 "use client";
 
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
+import { compactMenuGroups } from "@/components/CompactMenuGroups";
 import { useMemo } from "react";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -11,6 +13,7 @@ import { menuGroups, visibleMenuGroups, type MenuVisibilityContext } from "@/com
 
 export const useVisibleMenuGroups = () => {
   const { userId, userRole, isViewOnly } = useAuthorized();
+  const { compact } = useDashboardMode();
   const isOrgAdmin = useIsOrgAdmin();
   const { data: teams } = useTeams({ enabled: false });
   const { data: settings } = useUISettings();
@@ -32,6 +35,7 @@ export const useVisibleMenuGroups = () => {
       disableVectorStoresForInternalUsers: Boolean(values?.disable_vector_stores_for_internal_users),
       allowVectorStoresForTeamAdmins: Boolean(values?.allow_vector_stores_for_team_admins),
     };
-    return visibleMenuGroups(menuGroups, context);
-  }, [isOrgAdmin, isTeamAdmin, isViewOnly, lensConnected, userRole, values]);
+    const allowed = visibleMenuGroups(menuGroups, context);
+    return compact ? compactMenuGroups(allowed) : allowed;
+  }, [compact, isOrgAdmin, isTeamAdmin, isViewOnly, lensConnected, userRole, values]);
 };

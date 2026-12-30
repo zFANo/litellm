@@ -40,6 +40,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 
 const MODEL_TAB_SLUGS = [
@@ -105,6 +106,7 @@ const renderPanel = (key: string) => {
 
 export default function ModelsAndEndpointsPage() {
   const { t } = useTranslation();
+  const { compact } = useDashboardMode();
   const controlPlane = useControlPlane();
   const { accessToken, userRole, userId: userID, premiumUser, isViewOnly } = useAuthorized();
   const { data: teams } = useTeams();
@@ -136,18 +138,18 @@ export default function ModelsAndEndpointsPage() {
     () => [
       "",
       ...(canCreate ? (["add"] as const) : []),
-      ...(isAdmin || canViewAutoRouters ? (["auto-routers"] as const) : []),
+      ...(!compact && (isAdmin || canViewAutoRouters) ? (["auto-routers"] as const) : []),
       // effectiveSessionRole reports proxy_admin_viewer as "Admin", so isAdmin alone would show a
       // viewer these write-only panels; only the raw-role isViewOnly separates them. Health Status
       // stays: it is the bucket's one read view, and viewers keep read parity with admins.
       ...(!isViewOnly && (isAdmin || isInternalUser) ? (["llm-credentials"] as const) : []),
-      ...(isAdmin && !isViewOnly ? (["pass-through"] as const) : []),
+      ...(!compact && isAdmin && !isViewOnly ? (["pass-through"] as const) : []),
       ...(isAdmin ? (["health"] as const) : []),
-      ...(isAdmin && !isViewOnly
+      ...(!compact && isAdmin && !isViewOnly
         ? (["retry-settings", "model-group-alias", "access-group-budgets", "price-data"] as const)
         : []),
     ],
-    [canCreate, canViewAutoRouters, isAdmin, isInternalUser, isViewOnly],
+    [compact, canCreate, canViewAutoRouters, isAdmin, isInternalUser, isViewOnly],
   );
 
   const visibleKeys: readonly string[] = visibleSlugs.map((slug) => slug || BASE_TAB_KEY);

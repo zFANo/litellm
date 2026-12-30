@@ -9339,6 +9339,17 @@
   },
   "shell": {
     "nav": {
+      "compact": {
+        "overview": "Overview",
+        "catalog": "Models & credentials",
+        "credentials": "Credentials",
+        "analytics": "Usage analytics",
+        "compare": "Model comparison",
+        "monitoring": "Monitoring",
+        "advanced": "Advanced settings",
+        "showFull": "Switch to full mode",
+        "showCompact": "Switch to compact mode"
+      },
       "groups": {
         "aiGateway": "AI GATEWAY",
         "observability": "OBSERVABILITY",

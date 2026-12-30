@@ -5,6 +5,7 @@ import { useTranslation } from "react-i18next";
 import { DashboardHeader } from "@/components/DashboardHeader";
 import Navbar from "@/components/navbar";
 import LoadingScreen from "@/components/common_components/LoadingScreen";
+import { DashboardModeProvider } from "@/contexts/DashboardModeContext";
 import { ThemeProvider } from "@/contexts/ThemeContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrentUser";
@@ -376,7 +377,9 @@ function LayoutContent({ children }: { children: React.ReactNode }) {
   return (
     <ThemeProvider accessToken={accessToken}>
       <GatewayLensNavigationProvider>
-        <DashboardShell>{children}</DashboardShell>
+        <DashboardModeProvider>
+          <DashboardShell>{children}</DashboardShell>
+        </DashboardModeProvider>
       </GatewayLensNavigationProvider>
     </ThemeProvider>
   );

@@ -22,10 +22,11 @@ async function fetchBlogPosts(): Promise<BlogPostsResponse> {
   return response.json();
 }
 
-export const useBlogPosts = () => {
+export const useBlogPosts = (enabled = true) => {
   return useQuery<BlogPostsResponse>({
     queryKey: ["blogPosts"],
     queryFn: fetchBlogPosts,
+    enabled,
     staleTime: 60 * 60 * 1000,
     retry: 1,
     retryDelay: 0,

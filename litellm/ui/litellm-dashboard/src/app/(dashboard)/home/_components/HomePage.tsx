@@ -1,5 +1,6 @@
 "use client";
 
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
 import { ArrowRight, House, Plus, Rocket, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -24,8 +25,10 @@ export default function HomePage() {
   const { t, i18n } = useTranslation();
   const { isViewOnly } = useAuthorized();
   const usage = useHomeUsage();
-  const blog = useBlogPosts();
+  const { compact } = useDashboardMode();
+  const blog = useBlogPosts(!compact);
   const launches = latestLaunches(blog.data?.posts ?? []);
+  const showLaunches = !compact && (blog.isLoading || launches.length > 0);
   const { series, ranking } = useBreakdown(usage.results, LEADERBOARD, 8);
 
   return (
@@ -33,7 +36,7 @@ export default function HomePage() {
       <PageHeader>
         <PageHeaderTitle>
           <House />
-          {t("home.page.title")}
+          {compact ? t("shell.nav.compact.overview") : t("home.page.title")}
         </PageHeaderTitle>
         {!isViewOnly && (
           <PageHeaderControls>
@@ -45,7 +48,7 @@ export default function HomePage() {
         )}
       </PageHeader>
 
-      <WrappedHomeCard />
+      {!compact && <WrappedHomeCard />}
 
       <section aria-label={t("home.page.usageAria", { days: HOME_USAGE_DAYS })}>
         {usage.failed ? (
@@ -66,9 +69,9 @@ export default function HomePage() {
         )}
       </section>
 
-      <div className="grid gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]">
+      <div className={compact ? "min-w-0" : "grid gap-6 xl:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]"}>
         <div className="flex min-w-0 flex-col gap-6">
-          {(blog.isLoading || launches.length > 0) && (
+          {showLaunches && (
             <section aria-labelledby="home-whats-new" data-testid="home-whats-new" className="flex flex-col gap-3">
               <div>
                 <h2 id="home-whats-new" className="flex items-center gap-2 text-lg font-semibold">
@@ -119,7 +122,7 @@ export default function HomePage() {
           </Panel>
         </div>
 
-        <UpdatesFeed className="self-start" />
+        {!compact && <UpdatesFeed className="self-start" />}
       </div>
     </>
   );

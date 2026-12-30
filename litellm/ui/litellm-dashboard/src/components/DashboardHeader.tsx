@@ -1,6 +1,8 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
+import { routeSegmentForPathname } from "@/utils/uiHref";
 import ThemeToggle from "@/components/ThemeToggle/ThemeToggle";
 import { usePathname } from "next/navigation";
 import { useTerminology } from "@/contexts/TerminologyContext";
@@ -34,7 +36,12 @@ export function DashboardHeader({
   const term = useTerminology();
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const { title } = getBreadcrumb(usePathname());
+  const { compact } = useDashboardMode();
+  const pathname = usePathname();
+  const route = routeSegmentForPathname(pathname) || "home";
+  let title = getBreadcrumb(pathname).title;
+  if (compact && route === "home") title = t("shell.nav.compact.overview");
+  if (compact && route === "playground") title = t("shell.nav.compact.compare");
   const { isControlPlane, selectedWorker } = useWorker();
   const isGatewayWorkspace = workspace === "gateway";
   const hasSelectedWorker = isControlPlane && selectedWorker !== null;
@@ -67,9 +74,11 @@ export function DashboardHeader({
               </div>
             </>
           )}
-          <DashboardCommunityLinks
-            className={showWorkerSelector ? "hidden @min-[840px]:flex" : "hidden @min-[400px]:flex"}
-          />
+          {!compact && (
+            <DashboardCommunityLinks
+              className={showWorkerSelector ? "hidden @min-[840px]:flex" : "hidden @min-[400px]:flex"}
+            />
+          )}
           <ThemeToggle />
           {deploymentHealth}
           <NotificationsBell

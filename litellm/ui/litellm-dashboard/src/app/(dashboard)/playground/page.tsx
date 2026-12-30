@@ -1,5 +1,6 @@
 "use client";
 
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
 import { productNames } from "@/i18n/untranslated/productNames";
 import { useState, useEffect } from "react";
 import { PlayCircle } from "lucide-react";
@@ -21,6 +22,7 @@ const PLAYGROUND_TABS = ["chat", "compare", "compliance", "system-one", "agent-b
 const TAB_TRIGGER = "h-full group-data-horizontal/tabs:after:-bottom-0.5";
 
 export default function PlaygroundPage() {
+  const { compact } = useDashboardMode();
   const { t } = useTranslation();
   const { accessToken, userRole, userId, disabledPersonalKeyCreation, token, isViewOnly } = useAuthorized();
   const [proxySettings, setProxySettings] = useState<ProxySettings | undefined>(undefined);
@@ -28,7 +30,7 @@ export default function PlaygroundPage() {
 
   useEffect(() => {
     const initializeProxySettings = async () => {
-      if (accessToken) {
+      if (!compact && accessToken) {
         const settings = await fetchProxySettings(accessToken);
         if (settings) {
           setProxySettings({
@@ -40,13 +42,21 @@ export default function PlaygroundPage() {
     };
 
     initializeProxySettings();
-  }, [accessToken]);
+  }, [accessToken, compact]);
 
   if (isViewOnly) {
     return (
       <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-8 text-center">
         <h1 className="text-2xl font-semibold">{t("playground.page.accessDenied.title")}</h1>
         <p className="text-muted-foreground">{t("playground.page.accessDenied.description")}</p>
+      </div>
+    );
+  }
+
+  if (compact) {
+    return (
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <CompareUI compact accessToken={accessToken} disabledPersonalKeyCreation={disabledPersonalKeyCreation} />
       </div>
     );
   }

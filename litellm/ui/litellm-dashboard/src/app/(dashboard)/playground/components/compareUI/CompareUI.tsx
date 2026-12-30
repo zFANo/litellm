@@ -49,11 +49,12 @@ export interface ComparisonInstance {
   traceId?: string;
 }
 interface CompareUIProps {
+  compact?: boolean;
   accessToken: string | null;
   disabledPersonalKeyCreation: boolean;
 }
 const DEFAULT_ENDPOINT = EndpointId.CHAT_COMPLETIONS;
-export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: CompareUIProps) {
+export default function CompareUI({ accessToken, disabledPersonalKeyCreation, compact = false }: CompareUIProps) {
   const { t } = useTranslation();
   const [comparisons, setComparisons] = useState<ComparisonInstance[]>([
     {
@@ -189,7 +190,8 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
   }, [effectiveApiKey, isA2AMode]);
 
   useEffect(() => {
-    if (modelOptions.length === 0) {
+    // Compact mode requires an explicit choice, including for paid API routes.
+    if (compact || modelOptions.length === 0) {
       return;
     }
     setComparisons((prev) =>
@@ -208,7 +210,7 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
         };
       }),
     );
-  }, [modelOptions]);
+  }, [compact, modelOptions]);
   const maxComparisons = 3;
   const addComparison = () => {
     if (comparisons.length >= maxComparisons) {
@@ -218,7 +220,7 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
     const fallbackAgent = agentOptions[comparisons.length % (agentOptions.length || 1)]?.agent_name ?? "";
     const newComparison: ComparisonInstance = {
       id: Date.now().toString(),
-      model: fallbackModel,
+      model: compact ? "" : fallbackModel,
       agent: fallbackAgent,
       messages: [],
       isLoading: false,
@@ -688,7 +690,7 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
       <div className="rounded-2xl border border-border bg-card shadow-xs min-h-[calc(100vh-160px)] flex flex-col">
         <div className="border-b px-4 py-2">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className={compact ? "flex flex-wrap items-center gap-2" : "flex items-center gap-2"}>
               <span className="text-sm font-medium text-muted-foreground">
                 {t("playground.compare.header.keySource")}
               </span>
@@ -721,24 +723,29 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
                 />
               )}
             </div>
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-medium text-muted-foreground">
-                {t("playground.compare.header.endpoint")}
-              </span>
-              <Select value={selectedEndpoint} onValueChange={(value) => setSelectedEndpoint(value as EndpointIdType)}>
-                <SelectTrigger className="w-56" aria-label={t("playground.compare.header.endpoint")}>
-                  <SelectValue>{endpointConfig.label}</SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {getAvailableEndpoints().map((endpoint) => (
-                    <SelectItem key={endpoint.value} value={endpoint.value}>
-                      {endpoint.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex items-center gap-3">
+            {!compact && (
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-medium text-muted-foreground">
+                  {t("playground.compare.header.endpoint")}
+                </span>
+                <Select
+                  value={selectedEndpoint}
+                  onValueChange={(value) => setSelectedEndpoint(value as EndpointIdType)}
+                >
+                  <SelectTrigger className="w-56" aria-label={t("playground.compare.header.endpoint")}>
+                    <SelectValue>{endpointConfig.label}</SelectValue>
+                  </SelectTrigger>
+                  <SelectContent>
+                    {getAvailableEndpoints().map((endpoint) => (
+                      <SelectItem key={endpoint.value} value={endpoint.value}>
+                        {endpoint.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            <div className={compact ? "flex flex-wrap items-center gap-2" : "flex items-center gap-3"}>
               <Button variant="outline" onClick={clearAllChats} disabled={!hasMessages}>
                 <Eraser />
                 {t("playground.compare.header.clearAll")}
@@ -763,7 +770,9 @@ export default function CompareUI({ accessToken, disabledPersonalKeyCreation }: 
         <div
           className="grid flex-1 min-h-0 auto-rows-fr"
           style={{
-            gridTemplateColumns: `repeat(${comparisons.length}, minmax(0, 1fr))`,
+            gridTemplateColumns: compact
+              ? "repeat(auto-fit, minmax(min(100%, 18rem), 1fr))"
+              : `repeat(${comparisons.length}, minmax(0, 1fr))`,
           }}
         >
           {comparisons.map((comparison) => (

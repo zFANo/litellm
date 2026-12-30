@@ -195,6 +195,12 @@ describe("dashboard overlay boundaries", () => {
     const trigger = await screen.findByRole("button", { name: "Toggle Sidebar" });
     await user.click(trigger);
     const navigation = await screen.findByRole("dialog", { name: "Sidebar" });
+    const drawer = within(navigation);
+    expect(drawer.queryByText("Workflow Runs")).not.toBeInTheDocument();
+    await user.click(drawer.getByRole("button", { name: "Switch to full mode" }));
+    expect(drawer.getByRole("link", { name: "Virtual Keys" })).toBeVisible();
+    await user.click(drawer.getByRole("button", { name: "Switch to compact mode" }));
+    await user.click(drawer.getByRole("button", { name: "Models & credentials" }));
     expect(within(navigation).getByRole("link", { name: "Virtual Keys" })).toBeVisible();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());

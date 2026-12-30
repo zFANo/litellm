@@ -1,3 +1,6 @@
+import { useDashboardMode } from "@/contexts/DashboardModeContext";
+import { compactMenuGroups, compactRoute } from "@/components/CompactMenuGroups";
+import { findParentKey, findMenuItemKeys, groupsOpenFor, routeOf } from "./leftNavSelection";
 import { SidebarBrand } from "@/components/shared/SidebarBrand";
 import { GatewayLensNavigation } from "@/components/lens/GatewayLensNavigation";
 import { canViewProjectsPage, projectReaderRoles } from "@/app/(dashboard)/hooks/projects/projectAccess";
@@ -35,6 +38,7 @@ import {
 import {
   Activity,
   Aperture,
+  PanelLeft,
   BarChart3,
   Bell,
   Blocks,
@@ -567,28 +571,13 @@ const menuGroups: MenuGroup[] = [
 const HOME_ROUTE = "home";
 const LENS_ROUTE = "lens";
 
-export const routeOf = (item: MenuItem): string => item.route ?? item.page;
+export { routeOf };
 
 const CUSTOMER_SUBPAGES = ["customers/settings", "customers/access"] as const;
 
 const routeForPathname = (pathname: string): string =>
   CUSTOMER_SUBPAGES.find((page) => pathname.replace(/\/$/, "").endsWith(`/${page}`)) ??
   (routeSegmentForPathname(pathname) || HOME_ROUTE);
-
-const findParentKey = (route: string): string | null =>
-  menuGroups.flatMap((g) => g.items).find((item) => item.children?.some((c) => routeOf(c) === route))?.key ?? null;
-
-const findMenuItemKeys = (
-  route: string,
-  groups: readonly MenuGroup[],
-  fallback: readonly string[],
-): readonly string[] => {
-  const keys = groups
-    .flatMap((group) => group.items.flatMap((item) => [item, ...(item.children ?? [])]))
-    .filter((item) => routeOf(item) === route)
-    .map((item) => item.key);
-  return keys.length > 0 ? keys : fallback;
-};
 
 const findMenuItem = (route: string, groups: readonly MenuGroup[]) => {
   for (const { groupLabel, items } of groups) {
@@ -609,11 +598,6 @@ export const getBreadcrumb = (pathname: string): { section: string | null; title
   return match
     ? { section: sectionText(match.groupLabel), title: labelText(match.item) }
     : { section: null, title: prettify(route) };
-};
-
-const groupsOpenFor = (route: string) => {
-  const parent = findParentKey(route);
-  return new Set(parent ? [parent] : []);
 };
 
 const Sidebar_: React.FC<SidebarProps> = ({
@@ -640,31 +624,10 @@ const Sidebar_: React.FC<SidebarProps> = ({
   };
 
   const pathname = usePathname();
-  const currentRoute = controlPlane ? controlPlaneRoute(pathname) || HOME_ROUTE : routeForPathname(pathname);
-  const selectedKeys =
-    currentRoute === "aria"
-      ? []
-      : findMenuItemKeys(
-          currentRoute,
-          [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup],
-          controlPlane ? [] : [HOME_ROUTE],
-        );
-  const inLensWorkspace = currentRoute === LENS_ROUTE;
-
-  const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute));
-
-  // Keep the active page's parent group expanded as the user navigates, using the
-  // "adjust state during render" pattern rather than an effect (avoids a
-  // setState-in-effect render cascade).
-  const [prevRoute, setPrevRoute] = useState(currentRoute);
-  if (currentRoute !== prevRoute) {
-    setPrevRoute(currentRoute);
-    const parent = findParentKey(currentRoute);
-    if (parent && !openGroups.has(parent)) {
-      setOpenGroups((prev) => new Set(prev).add(parent));
-    }
-  }
-
+  const { compact, toggle, modelTab } = useDashboardMode();
+  const showUsageCard = !compact && !controlPlane && isAdminRole(userRole);
+  const modeLabel = compact ? t("shell.nav.compact.showFull") : t("shell.nav.compact.showCompact");
+  const route = controlPlane ? controlPlaneRoute(pathname) || HOME_ROUTE : routeForPathname(pathname);
   const isTeamAdmin = useMemo(() => isUserTeamAdminForAnyTeam(teams ?? null, userId ?? ""), [teams, userId]);
   const { hasGrant: hasAppGrant } = useGrantedApps();
   const { data: lensService } = useLensService(!isAdminRole(userRole));
@@ -684,8 +647,10 @@ const Sidebar_: React.FC<SidebarProps> = ({
       disableVectorStoresForInternalUsers,
       allowVectorStoresForTeamAdmins,
     };
-    return visibleMenuGroups(pluginMode === "customer-portal" ? customerPortalGroups : menuGroups, context);
+    const allowed = visibleMenuGroups(pluginMode === "customer-portal" ? customerPortalGroups : menuGroups, context);
+    return compact ? compactMenuGroups(allowed) : allowed;
   }, [
+    compact,
     controlPlane,
     t,
     pluginMode,
@@ -701,6 +666,29 @@ const Sidebar_: React.FC<SidebarProps> = ({
     isViewOnly,
     userRole,
   ]);
+
+  const activeGroups = compact ? visibleGroups : [...menuGroups, ...customerPortalGroups, controlPlaneMenuGroup];
+  const currentRoute = compact ? compactRoute(route, modelTab) : route;
+  const selection = `${compact}:${currentRoute}`;
+  const selectedKeys =
+    currentRoute === "aria"
+      ? []
+      : findMenuItemKeys(currentRoute, activeGroups, controlPlane || compact ? [] : [HOME_ROUTE]);
+  const inLensWorkspace = !compact && currentRoute === LENS_ROUTE;
+
+  const [openGroups, setOpenGroups] = useState<Set<string>>(() => groupsOpenFor(currentRoute, activeGroups));
+
+  // Keep the active page's parent group expanded as the user navigates, using the
+  // "adjust state during render" pattern rather than an effect (avoids a
+  // setState-in-effect render cascade).
+  const [prevSelection, setPrevSelection] = useState(selection);
+  if (selection !== prevSelection) {
+    setPrevSelection(selection);
+    const parent = findParentKey(currentRoute, activeGroups);
+    if (parent && !openGroups.has(parent)) {
+      setOpenGroups((prev) => new Set(prev).add(parent));
+    }
+  }
 
   const setGroupOpen = (key: string, open: boolean) => {
     if (collapsed) {
@@ -746,7 +734,9 @@ const Sidebar_: React.FC<SidebarProps> = ({
   );
 
   const renderItem = (item: MenuItem) => {
-    const active = selectedKeys.includes(item.key);
+    const childActive = item.children?.some((child) => selectedKeys.includes(child.key));
+    const highlightParent = compact && collapsed && childActive;
+    const active = selectedKeys.includes(item.key) || highlightParent;
     const title = collapsed ? term(labelText(item)) : undefined;
     if (!item.children?.length) return renderLeaf(item);
 
@@ -784,15 +774,17 @@ const Sidebar_: React.FC<SidebarProps> = ({
       <div className="contents" onClickCapture={closeMobileSidebarOnLinkClick}>
         <SidebarBrand accessToken={accessToken} homeLabel={t("shell.nav.homeLink")} />
 
-        <SidebarGroup className="gap-1 px-3 pt-3 pb-1">
-          {!controlPlane && (
-            <ViewSwitcher
-              collapsed={collapsed}
-              className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
-            />
-          )}
-          {!controlPlane && !inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
-        </SidebarGroup>
+        {!compact && (
+          <SidebarGroup className="gap-1 px-3 pt-3 pb-1">
+            {!controlPlane && (
+              <ViewSwitcher
+                collapsed={collapsed}
+                className="h-9 w-full max-w-none justify-start shadow-none group-data-[collapsible=icon]:size-9 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 [&_[data-slot=workspace-label]]:flex-1 [&_[data-slot=workspace-label]]:text-left group-data-[collapsible=icon]:[&_[data-slot=workspace-label]]:hidden"
+              />
+            )}
+            {!controlPlane && !inLensWorkspace && <AriaSidebarLink active={currentRoute === "aria"} />}
+          </SidebarGroup>
+        )}
         <SidebarContent>
           <ScrollArea className="min-h-0 flex-1">
             {inLensWorkspace ? (
@@ -807,9 +799,11 @@ const Sidebar_: React.FC<SidebarProps> = ({
                         className="my-2 hidden data-horizontal:w-auto group-data-[collapsible=icon]:block"
                       />
                     )}
-                    <SidebarGroupLabel className="block h-auto pt-3 pb-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase group-data-[collapsible=icon]:hidden">
-                      {term(groupText(group.groupLabel))}
-                    </SidebarGroupLabel>
+                    {group.groupLabel && (
+                      <SidebarGroupLabel className="block h-auto pt-3 pb-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase group-data-[collapsible=icon]:hidden">
+                        {term(groupText(group.groupLabel))}
+                      </SidebarGroupLabel>
+                    )}
                     <SidebarMenu className={navMenuClassName}>
                       {group.items.map((item) => renderItem(item))}
                     </SidebarMenu>
@@ -821,7 +815,18 @@ const Sidebar_: React.FC<SidebarProps> = ({
         </SidebarContent>
 
         <SidebarFooter className="flex-none gap-2.5 border-t border-sidebar-border p-3">
-          {!controlPlane && isAdminRole(userRole) && (
+          {toggle && (
+            <SidebarMenuButton
+              onClick={toggle}
+              aria-label={modeLabel}
+              title={modeLabel}
+              className={navMenuButtonClassName}
+            >
+              <PanelLeft {...ICON} />
+              <span className="truncate group-data-[collapsible=icon]:hidden">{modeLabel}</span>
+            </SidebarMenuButton>
+          )}
+          {showUsageCard && (
             <SidebarUsageCard accessToken={accessToken} collapsed={collapsed} onExpandRail={() => setOpen(true)} />
           )}
           <SidebarAccountMenu onLogout={controlPlane?.logout ?? logout} collapsed={collapsed} />
