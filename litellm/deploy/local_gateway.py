@@ -39,9 +39,12 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--migrate-only", action="store_true")
     parser.add_argument("--catalog-sources", type=Path)
     parser.add_argument("--desktop-default")
+    parser.add_argument("--mock-reserve-port", type=port)
     args: Final = parser.parse_args()
     if bool(args.catalog_sources) != bool(args.desktop_default):
         parser.error("--catalog-sources and --desktop-default must be specified together")
+    if args.mock_reserve_port and (not args.catalog_sources or args.mock_reserve_port in (args.port, args.pg_port)):
+        parser.error("Reserve simulation requires a catalog and a separate loopback port")
     return args
 
 
@@ -98,7 +101,7 @@ def ensure_database(args: argparse.Namespace) -> None:
                 if not decrypt_if_encrypted_with(ciphertext, os.environ["LITELLM_SALT_KEY"]):
                     raise ValueError("Stored API credential cannot be decrypted")
         if (
-            args.catalog_sources
+            not args.mock_reserve_port
             and not args.migrate_only
             and connection.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]
         ):
@@ -186,7 +189,9 @@ def main() -> None:
                 from litellm.proxy.proxy_server import app
 
                 os.environ["LITELLM_LOCAL_CATALOG_ORDER"] = "1"
-                register_catalog(app, args.catalog_sources, args.private, args.desktop_default, args.port)
+                register_catalog(
+                    app, args.catalog_sources, args.private, args.desktop_default, args.port, args.mock_reserve_port
+                )
     except (ValueError, OSError, psycopg.Error, subprocess.CalledProcessError):
         raise SystemExit("Local gateway preflight failed. Check database and private credentials.") from None
     from litellm.proxy.proxy_cli import run_server

@@ -20,13 +20,13 @@ from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
+from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE, PREFIX, SubscriptionFallback, mount
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.router import LiteLLM_Params
 
 ANCHOR: Final = "gpt-6.2-sol"
 MESSAGES: Final = frozenset((ANCHOR, "gpt-6.1-terra", "gpt-6.3-astra"))
 EXCLUDED: Final = frozenset(("gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"))
-PREFIX: Final = "local-codex-auto-native-"
 VERSION: Final = "0.180.0"
 SUBSCRIPTION_URL: Final = "https://chatgpt.com/backend-api/codex/models"
 API_URL: Final = "https://api.openai.com/v1/models"
@@ -164,7 +164,7 @@ class Deployment:
     params: dict[str, str | int]
 
 
-def deployments(lines: tuple[Line, ...], models: dict[str, str]) -> dict[str, Deployment]:
+def deployments(lines: tuple[Line, ...], models: dict[str, str], *, reserves: bool = False) -> dict[str, Deployment]:
     result: Final[dict[str, Deployment]] = {}
     for slug, title in models.items():
         for line in lines:
@@ -174,6 +174,17 @@ def deployments(lines: tuple[Line, ...], models: dict[str, str]) -> dict[str, De
                 title + " (API)" if manual else title,
                 {"model": line.prefix + slug, line.binding: line.value, "order": line.order},
             )
+            if manual and reserves:
+                result[f"{PREFIX}{slug}-reserve-{line.suffix}"] = Deployment(
+                    slug,
+                    title,
+                    {
+                        "model": line.prefix + slug,
+                        line.binding: line.value,
+                        "order": line.order + 2,
+                        "api_base": DISABLED_BASE,
+                    },
+                )
     return result
 
 
@@ -217,9 +228,9 @@ class Changes:
     published_revision: object = None
 
 
-def plan(
-    db: psycopg.Connection, routes: dict[str, Deployment], lines: tuple[Line, ...], before: Grants, default: str
-) -> Changes:
+def inventory(
+    db: psycopg.Connection, routes: dict[str, Deployment], lines: tuple[Line, ...]
+) -> tuple[set[str], list[str], dict[str, str]]:
     aliases: Final = dict.fromkeys(route.alias for route in routes.values())
     owned: Final = {f"{ANCHOR}-{line.suffix}" for line in lines}
     existing: Final[set[str]] = set()
@@ -231,9 +242,11 @@ def plan(
         (list(aliases),),
     )
     for identifier, name, params, info, blocked in rows:
-        if identifier in (f"{PREFIX}{name}-reserve-api-200", f"{PREFIX}{name}-reserve-api-100"):
-            if not blocked:
-                raise Conflict("Active reserve deployment")
+        if (
+            blocked
+            and identifier not in routes
+            and identifier in (f"{PREFIX}{name}-reserve-api-200", f"{PREFIX}{name}-reserve-api-100")
+        ):
             continue
         if (
             identifier.startswith(PREFIX)
@@ -264,11 +277,19 @@ def plan(
         existing.add(identifier)
         if info["display_name"] != route.label:
             labels[identifier] = info["display_name"]
+    return owned, sorted(routes.keys() - existing), labels
+
+
+def plan(
+    db: psycopg.Connection, routes: dict[str, Deployment], lines: tuple[Line, ...], before: Grants, default: str
+) -> Changes:
+    owned, created, labels = inventory(db, routes, lines)
+    aliases: Final = dict.fromkeys(route.alias for route in routes.values())
     removed: Final = owned - aliases.keys()
     desired: Final = list(dict.fromkeys([*(alias for alias in before.desktop if alias not in removed), *aliases]))
     if default not in desired:
         raise Conflict("Desktop default would be lost")
-    return Changes(sorted(routes.keys() - existing), labels, before, desired)
+    return Changes(created, labels, before, desired)
 
 
 def set_models(db: psycopg.Connection, token: str, models: list[str]) -> None:
@@ -393,22 +414,31 @@ async def verify(port: int, keys: tuple[str, str], routes: dict[str, Deployment]
                 raise Conflict("Gateway catalog mismatch")
 
 
-async def synchronize(dsn: str, path: Path, private: Path, default: str, port: int, apply: bool) -> dict[str, object]:
+async def synchronize(
+    dsn: str, path: Path, private: Path, default: str, port: int, apply: bool, guard: SubscriptionFallback | None = None
+) -> dict[str, object]:
     lines: Final = sources(path, private)
+    if guard and guard.lines != lines:
+        raise Conflict("Restart required after changing subscription bindings")
     desktop: Final = read_private(private / "desktop-key").strip()
     messages: Final = read_private(private / "messages-key").strip()
     tokens: Final = (hash_token(desktop), hash_token(messages))
     before, keys = await asyncio.to_thread(snapshot, dsn, lines, tokens)
     models: Final = await discover(lines, keys)
-    routes: Final = deployments(lines, models)
+    routes: Final = deployments(lines, models, reserves=guard is not None)
     changes: Final = await asyncio.to_thread(apply_plan, dsn, lines, keys, tokens, before, routes, default, apply)
     if apply:
+        previous: Final = guard.routes if guard else {}
         try:
+            if guard:
+                guard.publish(routes)
             live: Final = await reload_catalog(tokens)
             if routes.keys() - live:
                 raise Conflict("Missing live deployments")
             await verify(port, (desktop, messages), routes, changes)
         except (Exception, asyncio.CancelledError):
+            if guard:
+                guard.publish(previous)
             try:
                 await asyncio.to_thread(restore, dsn, tokens, changes)
                 restored: Final = await reload_catalog(tokens)
@@ -428,10 +458,32 @@ async def synchronize(dsn: str, path: Path, private: Path, default: str, port: i
     }
 
 
-def register_catalog(app: FastAPI, path: Path, private: Path, default: str, port: int) -> None:
+def restore_guard(dsn: str, lines: tuple[Line, ...], port: int) -> SubscriptionFallback:
+    guard: Final = SubscriptionFallback(lines, port)
+    with connect(dsn) as db:
+        if db.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]:
+            models: Final = dict(
+                db.execute("""SELECT model_name,model_info->>'display_name' FROM "LiteLLM_ProxyModelTable"
+                WHERE model_id LIKE 'local-codex-auto-native-%-reserve-api-%' AND blocked IS NOT TRUE""")
+            )
+            if models:
+                routes: Final = deployments(lines, models, reserves=True)
+                _, missing, _ = inventory(db, routes, lines)
+                if missing:
+                    raise Conflict("Incomplete reserve configuration")
+                guard.publish(routes)
+    return guard
+
+
+def register_catalog(
+    app: FastAPI, path: Path, private: Path, default: str, port: int, mock_reserve_port: int | None = None
+) -> None:
     lock: Final = asyncio.Lock()
     # Capture the validated libpq URL before proxy_cli appends Prisma-only parameters.
     dsn: Final = os.environ["DATABASE_URL"]
+    guard: Final = restore_guard(dsn, sources(path, private), mock_reserve_port) if mock_reserve_port else None
+    if guard:
+        mount(app, guard)
 
     @app.post("/local/catalog/sync", include_in_schema=False)
     async def sync(request: Request, apply: bool = False) -> dict[str, object]:
@@ -444,7 +496,7 @@ def register_catalog(app: FastAPI, path: Path, private: Path, default: str, port
             raise HTTPException(409, "Catalog sync already running")
         async with lock:
             # A disconnected caller must not abandon a committing database thread before publication.
-            task: Final = asyncio.create_task(synchronize(dsn, path, private, default, port, apply))
+            task: Final = asyncio.create_task(synchronize(dsn, path, private, default, port, apply, guard))
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:

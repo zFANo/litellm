@@ -1,0 +1,184 @@
+"""Single-worker subscription limits for the local gateway's loopback simulation."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Final
+
+import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+from litellm.litellm_core_utils.litellm_logging import priced_router_model_id
+from litellm.types.utils import CallTypes
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from litellm.proxy.common_utils.local_catalog import Deployment, Line
+
+PREFIX: Final = "local-codex-auto-native-"
+# An installed row alone can never select an HTTP destination.
+DISABLED_BASE: Final = "local-reserve://disabled"
+WINDOW_SECONDS: Final = 60
+
+
+def deployment_id(data: Mapping[str, object]) -> str:
+    identifier: Final = (as_str_mapping(data.get("model_info")) or {}).get("id")
+    return identifier if isinstance(identifier, str) else ""
+
+
+class SubscriptionFallback(CustomLogger):
+    def __init__(self, lines: tuple[Line, ...], port: int, clock: Callable[[], float] = time.monotonic) -> None:
+        super().__init__()
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid simulation port")
+        self.destination = f"http://127.0.0.1:{port}/v1"
+        self.lines = lines
+        self.clock = clock
+        self.routes: Mapping[str, Deployment] = {}
+        self.aliases: frozenset[str] = frozenset()
+        self.limited_until: dict[str, float] = {}
+
+    def publish(self, routes: Mapping[str, Deployment]) -> None:
+        self.routes = routes
+        self.aliases = frozenset(route.alias for route in routes.values())
+        self.limited_until = {key: end for key, end in self.limited_until.items() if key in routes}
+
+    def ready(self, slug: str) -> bool:
+        now: Final = self.clock()
+        return all(self.limited_until.get(f"{PREFIX}{slug}-pro-{plan}", 0) > now for plan in (200, 100))
+
+    def allowed(
+        self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None = None
+    ) -> bool:
+        route: Final = self.routes.get(identifier)
+        if route is None:
+            return (
+                not identifier.startswith(PREFIX)
+                and group not in self.aliases
+                and params.get("api_base") != DISABLED_BASE
+            )
+        if group != route.alias:
+            return False
+        provider: Final = "chatgpt" if "chatgpt_auth_file" in route.params else "openai"
+        if params.get("custom_llm_provider", provider) != provider or params.get("base_url"):
+            return False
+        if provider == "chatgpt":
+            # Messages bridges through completion to Responses, which resolves the
+            # subscription token and drops order. Retain the account and model checks.
+            return (
+                params.get("model") == route.params["model"]
+                and params.get("chatgpt_auth_file") == route.params["chatgpt_auth_file"]
+                and params.get("order", route.params["order"]) == route.params["order"]
+                and not params.get("litellm_credential_name")
+            )
+        expected = route.params
+        # The Chat bridge normalizes openai/responses/<slug> and consumes order.
+        if call_type == CallTypes.aresponses and params.get("api_key") and params.get("order") is None:
+            expected = {**route.params, "model": str(route.params["model"]).replace("openai/responses/", "openai/", 1)}
+            del expected["order"]
+        if any(params.get(k) != v for k, v in expected.items()) or params.get("chatgpt_auth_file"):
+            return False
+        # Both bridges can resolve the named credential before the inner call.
+        if params.get("api_key"):
+            name: Final = str(route.params["litellm_credential_name"])
+            if params["api_key"] != CredentialAccessor.get_credential_values(name).get("api_key"):
+                return False
+        if route.params.get("api_base") == DISABLED_BASE:
+            return self.ready(route.alias)
+        return True
+
+    async def async_filter_deployments(
+        self,
+        model: str,
+        healthy_deployments: list[dict[str, object]],
+        messages: object = None,
+        request_kwargs: dict[str, object] | None = None,
+        parent_otel_span: object = None,
+    ) -> list[dict[str, object]]:
+        return [
+            row
+            for row in healthy_deployments
+            if self.allowed(deployment_id(row), model, as_str_mapping(row.get("litellm_params")) or {})
+        ]
+
+    async def async_pre_call_deployment_hook(
+        self, kwargs: dict[str, object], call_type: CallTypes | None
+    ) -> dict[str, object] | None:
+        identifier: Final = deployment_id(kwargs)
+        metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or as_str_mapping(kwargs.get("metadata")) or {}
+        group: Final = metadata.get("model_group")
+        if not self.allowed(identifier, group, kwargs, call_type):
+            # A rejected attempt can itself trigger the next order. Invalidate the
+            # pair before returning control to the router on an identity mismatch.
+            if isinstance(group, str) and group in self.aliases:
+                self.limited_until.pop(f"{PREFIX}{group}-pro-200", None)
+                self.limited_until.pop(f"{PREFIX}{group}-pro-100", None)
+            raise PermissionError("Subscription fallback denied")
+        route: Final = self.routes.get(identifier)
+        if route is None:
+            return None
+        if "chatgpt_auth_file" in route.params:
+            # Retrying a previously limited subscription invalidates stale evidence even on cancellation.
+            self.limited_until.pop(identifier, None)
+        if route.params.get("api_base") == DISABLED_BASE:
+            if call_type in (CallTypes.anthropic_messages, CallTypes.acompletion):
+                return None
+            if self not in litellm.callbacks or kwargs.get("custom_llm_provider") != "openai":
+                raise PermissionError("Reserve destination unavailable")
+            if call_type != CallTypes.aresponses:
+                raise PermissionError("Unsupported reserve operation")
+            return {**kwargs, "api_base": self.destination}
+        return None
+
+    async def async_post_call_failure_deployment_hook(
+        self,
+        request_data: Mapping[str, object],
+        exception: Exception,
+        call_type: CallTypes | None,
+        fallback_depth: int | None = None,
+    ) -> None:
+        identifier: Final = deployment_id(request_data)
+        route: Final = self.routes.get(identifier)
+        if route is None or "chatgpt_auth_file" not in route.params or call_type != CallTypes.aresponses:
+            return
+        metadata: Final = (
+            as_str_mapping(request_data.get("litellm_metadata")) or as_str_mapping(request_data.get("metadata")) or {}
+        )
+        if getattr(exception, "status_code", None) == 429 and self.allowed(
+            identifier, metadata.get("model_group"), request_data
+        ):
+            self.limited_until[identifier] = self.clock() + WINDOW_SECONDS
+        else:
+            self.limited_until.pop(identifier, None)
+
+    async def async_post_call_success_deployment_hook(
+        self, request_data: Mapping[str, object], response: object, call_type: CallTypes | None
+    ) -> None:
+        # Completed Responses streams keep the deployment id in the logging metadata.
+        identifier: Final = deployment_id(request_data) or priced_router_model_id(request_data.get("litellm_params"))
+        if identifier:
+            self.limited_until.pop(identifier, None)
+
+
+def mount(app: FastAPI, guard: SubscriptionFallback) -> None:
+    original: Final = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncIterator[object]:
+        async with original(application) as state:
+            litellm.logging_callback_manager.add_litellm_callback(guard)
+            if guard not in litellm.callbacks:
+                raise RuntimeError("Subscription fallback guard unavailable")
+            try:
+                yield state
+            finally:
+                guard.publish({})
+                litellm.logging_callback_manager.remove_callback_from_list_by_object(
+                    litellm.callbacks, guard, require_self=False
+                )
+
+    app.router.lifespan_context = lifespan

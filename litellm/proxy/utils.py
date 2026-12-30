@@ -2377,14 +2377,13 @@ def _proxy_only_error_log_fields(
     )
 
 
-def _attribution_to_the_fallback_that_answered_without_an_image(
-    request_data: Mapping[str, object], standard_logging_object: object, client_seen: Mapping[str, object] | None
+def _attribution_to_answering_fallback(
+    request_data: Mapping[str, object], standard_logging_object: object, answered_id: str | None
 ) -> Mapping[str, object]:
     from litellm.proxy.hooks.proxy_track_cost_callback import deployment_attribution
     from litellm.proxy.proxy_server import llm_router
 
     logged: Final = _as_str_mapping(standard_logging_object)
-    answered_id: Final = None if client_seen is None else _record_deployment_id(client_seen)
     if llm_router is None or answered_id is None:
         return _EMPTY_LIFT
     if not logged or answered_id == logged.get("model_id"):
@@ -2475,11 +2474,21 @@ def _failure_fields_to_lift(
             _logging_obj.cost_allowance_allocation if isinstance(_logging_obj, Logging) else None,
         ),
     )
+    # A local Responses stream can break after a fallback emitted output. The
+    # failure snapshot still names the first attempt, the router log names the sender.
+    partial_local_stream: Final = (
+        _deployment_id is not None
+        and _deployment_id.startswith("local-codex-auto-native-")
+        and _model_call_details.get("combined_usage_object") is not None
+        and _model_call_details.get("stream") is True
+    )
     _attribution: Final = (
-        _attribution_to_the_fallback_that_answered_without_an_image(
-            request_data, _model_call_details.get("standard_logging_object"), _client_seen
+        _attribution_to_answering_fallback(
+            request_data,
+            _model_call_details.get("standard_logging_object"),
+            _record_deployment_id(_client_seen) if _client_seen is not None else _deployment_id,
         )
-        if answered_without_an_image
+        if (answered_without_an_image and _client_seen is not None) or partial_local_stream
         else _EMPTY_LIFT
     )
     return MappingProxyType({**{key: value for key, value in _entries if value is not None}, **_attribution})
