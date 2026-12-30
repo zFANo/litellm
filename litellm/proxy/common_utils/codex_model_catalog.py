@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from functools import cache
@@ -819,6 +821,34 @@ def codex_catalog_rows(
     )
 
 
+_LOCAL_MODEL: Final = re.compile(r"gpt-(\d+(?:\.\d+)*)(?:-[a-z0-9]+)*")
+_LOCAL_LINES: Final = (
+    ("-sub-auto", 0),
+    ("-api-auto", 1),
+    ("-pro-200", 0),
+    ("-pro-100", 1),
+    ("-api-200", 2),
+    ("-api-100", 3),
+    ("-api", 1),
+)
+
+
+def local_catalog_order(rows: Sequence[CodexCatalogRow]) -> tuple[CodexCatalogRow, ...]:
+    """Sort versioned entries in their own slots before native priority assignment and byte trimming."""
+    ordered: Final = list(rows)
+    matches: Final[list[tuple[tuple[int, ...], str, int, int]]] = []
+    for index, row in enumerate(rows):
+        suffix, rank = next((line for line in _LOCAL_LINES if row.id.endswith(line[0])), ("", 0))
+        base: Final = row.id.removesuffix(suffix)
+        match: Final = _LOCAL_MODEL.fullmatch(base)
+        if match:
+            version: Final = tuple(-int(part) for part in match[1].split(".")) + (0,)
+            matches.append((version, base, rank, index))
+    for target, source in zip(matches, sorted(matches)):
+        ordered[target[3]] = rows[source[3]]
+    return tuple(ordered)
+
+
 def codex_model_list_body(
     rows: Sequence[ModelInfoResponse],
     entries: Sequence[tuple[str, str]],
@@ -833,8 +863,9 @@ def codex_model_list_body(
     """The `/v1/models?client_version=...` body, logging the models Codex's byte limit left out. `stock` and
     `instructions` are the requesting Codex release's catalog and prompt, the bundled ones when None."""
     byte_limit: Final = codex_catalog_byte_limit(client_version)
+    catalog: Final = codex_catalog_rows(rows, entries, llm_router, team_id, label_entries)
     body: Final = codex_models_response_json(
-        codex_catalog_rows(rows, entries, llm_router, team_id, label_entries),
+        local_catalog_order(catalog) if os.getenv("LITELLM_LOCAL_CATALOG_ORDER") == "1" else catalog,
         stock=stock,
         instructions=instructions,
         byte_limit=byte_limit,

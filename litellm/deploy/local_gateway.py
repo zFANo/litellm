@@ -37,7 +37,12 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--port", required=True, type=port)
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--migrate-only", action="store_true")
-    return parser.parse_args()
+    parser.add_argument("--catalog-sources", type=Path)
+    parser.add_argument("--desktop-default")
+    args: Final = parser.parse_args()
+    if bool(args.catalog_sources) != bool(args.desktop_default):
+        parser.error("--catalog-sources and --desktop-default must be specified together")
+    return args
 
 
 def secret(path: Path) -> str:
@@ -92,6 +97,17 @@ def ensure_database(args: argparse.Namespace) -> None:
             for (ciphertext,) in rows:
                 if not decrypt_if_encrypted_with(ciphertext, os.environ["LITELLM_SALT_KEY"]):
                     raise ValueError("Stored API credential cannot be decrypted")
+        if (
+            args.catalog_sources
+            and not args.migrate_only
+            and connection.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]
+        ):
+            active: Final = connection.execute(
+                """SELECT 1 FROM "LiteLLM_ProxyModelTable"
+                   WHERE model_id LIKE 'local-codex-auto-native-%-reserve-api-%' AND blocked IS NOT TRUE LIMIT 1"""
+            ).fetchone()
+            if active:
+                raise ValueError("Disable reserve deployments before enabling catalog sync")
     os.environ["DATABASE_URL"] = url
     sys.stderr.write("Local database ready and credentials checked\n")
 
@@ -165,6 +181,12 @@ def main() -> None:
         ensure_database(args)
         if not args.migrate_only:
             subscriptions(args.private, args.refresh)
+            if args.catalog_sources:
+                from litellm.proxy.common_utils.local_catalog import register_catalog
+                from litellm.proxy.proxy_server import app
+
+                os.environ["LITELLM_LOCAL_CATALOG_ORDER"] = "1"
+                register_catalog(app, args.catalog_sources, args.private, args.desktop_default, args.port)
     except (ValueError, OSError, psycopg.Error, subprocess.CalledProcessError):
         raise SystemExit("Local gateway preflight failed. Check database and private credentials.") from None
     from litellm.proxy.proxy_cli import run_server
