@@ -1,11 +1,11 @@
-"""Single-worker subscription limits for the local gateway's loopback simulation."""
+"""Single-worker subscription limits for the local gateway."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -31,11 +31,16 @@ def deployment_id(data: Mapping[str, object]) -> str:
 
 
 class SubscriptionFallback(CustomLogger):
-    def __init__(self, lines: tuple[Line, ...], port: int, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self, lines: tuple[Line, ...], port: int | Literal["openai"], clock: Callable[[], float] = time.monotonic
+    ) -> None:
         super().__init__()
-        if not 1 <= port <= 65535:
+        if port == "openai":
+            self.destination = "https://api.openai.com/v1"
+        elif type(port) is int and 1 <= port <= 65535:
+            self.destination = f"http://127.0.0.1:{port}/v1"
+        else:
             raise ValueError("Invalid simulation port")
-        self.destination = f"http://127.0.0.1:{port}/v1"
         self.lines = lines
         self.clock = clock
         self.routes: Mapping[str, Deployment] = {}

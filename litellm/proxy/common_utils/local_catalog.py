@@ -9,7 +9,7 @@ import re
 import secrets
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 import httpx
 import psycopg
@@ -50,8 +50,8 @@ class Line:
 def sources(path: Path, private: Path) -> tuple[Line, ...]:
     rows: Final = json.loads(path.read_text())
     params: Final = {row["model_name"]: row["litellm_params"] for row in rows}
-    if len(params) != len(rows):
-        raise Conflict("Duplicate source")
+    if len(params) != len(rows) or len(rows) != 4:
+        raise Conflict("Expected four distinct sources")
     lines: Final[list[Line]] = []
     for order, plan in enumerate((200, 100), 1):
         for kind, prefix, binding in (
@@ -458,9 +458,42 @@ async def synchronize(
     }
 
 
-def restore_guard(dsn: str, lines: tuple[Line, ...], port: int) -> SubscriptionFallback:
+def validate_local_catalog(
+    db: psycopg.Connection, lines: tuple[Line, ...], private: Path, default: str, *, legacy: bool = False
+) -> dict[str, Deployment]:
+    active: Final = dict(
+        db.execute("""SELECT model_id,model_name FROM "LiteLLM_ProxyModelTable" WHERE blocked IS NOT TRUE FOR SHARE""")
+    )
+    models: Final = {name: name for identifier, name in active.items() if identifier == f"{PREFIX}{name}-pro-200"}
+    if not MESSAGES.issubset(models) or any(not SLUG.fullmatch(slug) or slug.endswith("-api") for slug in models):
+        raise Conflict("Unexpected local catalog")
+    routes: Final = deployments(lines, models, reserves=True)
+    if active != {identifier: route.alias for identifier, route in routes.items()}:
+        raise Conflict("Incomplete local deployment set")
+    if legacy:
+        for identifier, route in routes.items():
+            if route.params.get("api_base") == DISABLED_BASE:
+                routes[identifier] = replace(route, params={k: v for k, v in route.params.items() if k != "api_base"})
+    inventory(db, routes, lines)
+    api_keys(db, lines)
+    tokens: Final = (
+        hash_token(read_private(private / "desktop-key").strip()),
+        hash_token(read_private(private / "messages-key").strip()),
+    )
+    desktop: Final = grants(db, tokens).desktop
+    if default not in desktop or sorted(desktop) != sorted({route.alias for route in routes.values()}):
+        raise Conflict("Unexpected desktop grants")
+    return routes
+
+
+def restore_guard(
+    dsn: str, lines: tuple[Line, ...], port: int | Literal["openai"], *, private: Path, default: str
+) -> SubscriptionFallback:
     guard: Final = SubscriptionFallback(lines, port)
     with connect(dsn) as db:
+        if port == "openai":
+            guard.publish(validate_local_catalog(db, lines, private, default))
+            return guard
         if db.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]:
             models: Final = dict(
                 db.execute("""SELECT model_name,model_info->>'display_name' FROM "LiteLLM_ProxyModelTable"
@@ -476,12 +509,26 @@ def restore_guard(dsn: str, lines: tuple[Line, ...], port: int) -> SubscriptionF
 
 
 def register_catalog(
-    app: FastAPI, path: Path, private: Path, default: str, port: int, mock_reserve_port: int | None = None
+    app: FastAPI,
+    path: Path,
+    private: Path,
+    default: str,
+    port: int,
+    mock_reserve_port: int | None = None,
+    *,
+    enable_reserve_api: bool = False,
 ) -> None:
     lock: Final = asyncio.Lock()
     # Capture the validated libpq URL before proxy_cli appends Prisma-only parameters.
     dsn: Final = os.environ["DATABASE_URL"]
-    guard: Final = restore_guard(dsn, sources(path, private), mock_reserve_port) if mock_reserve_port else None
+    if enable_reserve_api and mock_reserve_port is not None:
+        raise Conflict("Ambiguous reserve destination")
+    destination: Final[int | Literal["openai"] | None] = "openai" if enable_reserve_api else mock_reserve_port
+    guard: Final = (
+        restore_guard(dsn, sources(path, private), destination, private=private, default=default)
+        if destination is not None
+        else None
+    )
     if guard:
         mount(app, guard)
 

@@ -151,3 +151,29 @@ def test_unregistered_guard_cannot_activate_reserve() -> None:
     limited(guard, "pro-100")
     with pytest.raises(PermissionError):
         asyncio.run(guard.async_pre_call_deployment_hook(attempt("reserve-api-100"), CallTypes.aresponses))
+
+
+def test_opt_in_destination_only_replaces_sentinel_inside_window() -> None:
+    import litellm
+
+    clock: Final = Clock()
+    guard: Final = SubscriptionFallback(LINES, "openai", clock)
+    guard.publish(ROUTES)
+    request: Final = attempt("reserve-api-200")
+    litellm.logging_callback_manager.add_litellm_callback(guard)
+    try:
+        limited(guard, "pro-200")
+        with pytest.raises(PermissionError):
+            asyncio.run(guard.async_pre_call_deployment_hook(request, CallTypes.aresponses))
+        limited(guard, "pro-200")
+        limited(guard, "pro-100")
+        outgoing: Final = asyncio.run(guard.async_pre_call_deployment_hook(request, CallTypes.aresponses))
+        assert outgoing and outgoing["api_base"] == "https://api.openai.com/v1"
+        assert request["api_base"] == DISABLED_BASE
+        clock.now = 60
+        with pytest.raises(PermissionError):
+            asyncio.run(guard.async_pre_call_deployment_hook(request, CallTypes.aresponses))
+    finally:
+        litellm.logging_callback_manager.remove_callback_from_list_by_object(
+            litellm.callbacks, guard, require_self=False
+        )

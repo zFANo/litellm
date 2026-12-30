@@ -40,12 +40,16 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--migrate-only", action="store_true")
     parser.add_argument("--catalog-sources", type=Path)
     parser.add_argument("--desktop-default")
-    parser.add_argument("--mock-reserve-port", type=port)
+    reserve: Final = parser.add_mutually_exclusive_group()
+    reserve.add_argument("--mock-reserve-port", type=port)
+    reserve.add_argument("--enable-reserve-api", action="store_true")
     args: Final = parser.parse_args()
     if bool(args.catalog_sources) != bool(args.desktop_default):
         parser.error("--catalog-sources and --desktop-default must be specified together")
     if args.mock_reserve_port and (not args.catalog_sources or args.mock_reserve_port in (args.port, args.pg_port)):
         parser.error("Reserve simulation requires a catalog and a separate loopback port")
+    if args.enable_reserve_api and (not args.catalog_sources or args.migrate_only):
+        parser.error("Reserve API requires a running gateway with a validated catalog")
     return args
 
 
@@ -103,6 +107,7 @@ def ensure_database(args: argparse.Namespace) -> None:
                     raise ValueError("Stored API credential cannot be decrypted")
         if (
             not args.mock_reserve_port
+            and not args.enable_reserve_api
             and not args.migrate_only
             and connection.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]
         ):
@@ -191,7 +196,13 @@ def main() -> None:
 
                 os.environ["LITELLM_LOCAL_CATALOG_ORDER"] = "1"
                 register_catalog(
-                    app, args.catalog_sources, args.private, args.desktop_default, args.port, args.mock_reserve_port
+                    app,
+                    args.catalog_sources,
+                    args.private,
+                    args.desktop_default,
+                    args.port,
+                    args.mock_reserve_port,
+                    enable_reserve_api=args.enable_reserve_api,
                 )
             if args.usage_ledger:
                 from litellm.proxy.common_utils.usage_cost import mount
