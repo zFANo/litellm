@@ -302,32 +302,27 @@ def rebind(
         default,
         legacy=not archive.candidate,
         bound_private=archive.private,
-        allow_blocked_reserves=archive.candidate,
+        allow_blocked_reserves=True,
     )
     blocked = 0
     for identifier, route in routes.items():
         if "chatgpt_auth_file" in route.params:
-            field = "chatgpt_auth_file"
-            value = str(private / Path(str(route.params[field])).relative_to(archive.private))
-        elif "litellm_credential_name" in route.params and not route.alias.endswith("-api"):
-            field = "api_base"
-            value = DISABLED_BASE
-        else:
+            value: Final = str(private / Path(str(route.params["chatgpt_auth_file"])).relative_to(archive.private))
+            db.execute(
+                """UPDATE "LiteLLM_ProxyModelTable" SET litellm_params=litellm_params || %s WHERE model_id=%s""",
+                (Jsonb({"chatgpt_auth_file": encrypt_value_helper(value)}), identifier),
+            )
             continue
-        if archive.candidate and field == "api_base":
-            db.execute(
-                """UPDATE "LiteLLM_ProxyModelTable" SET blocked=false, litellm_params=litellm_params - 'api_base'
-                        WHERE model_id=%s""",
-                (identifier,),
-            )
-        else:
-            if field == "api_base" and block_reserves:
-                blocked += 1
-            db.execute(
-                """UPDATE "LiteLLM_ProxyModelTable" SET litellm_params=litellm_params || %s,
-                        blocked=CASE WHEN %s THEN true ELSE blocked END WHERE model_id=%s""",
-                (Jsonb({field: encrypt_value_helper(value)}), field == "api_base" and block_reserves, identifier),
-            )
+        if "litellm_credential_name" not in route.params or route.alias.endswith("-api"):
+            continue
+        override: Final = {} if archive.candidate else {"api_base": encrypt_value_helper(DISABLED_BASE)}
+        db.execute(
+            """UPDATE "LiteLLM_ProxyModelTable" SET blocked=%s,
+                    litellm_params=(litellm_params - 'api_base') || %s WHERE model_id=%s""",
+            (block_reserves, Jsonb(override), identifier),
+        )
+        if block_reserves:
+            blocked += 1
     validate_local_catalog(db, target, private, default, legacy=archive.candidate, allow_blocked_reserves=bool(blocked))
     return blocked
 
@@ -473,7 +468,7 @@ def main() -> None:
     recover.add_argument("--target", type=Path, required=True)
     recover.add_argument("--desktop-default", required=True)
     recover.add_argument(
-        "--enable-reserve-api", action="store_true", help="Keep candidate reserve placeholders unblocked"
+        "--enable-reserve-api", action="store_true", help="Restore unblocked reserve routes in the target layout"
     )
     recover.set_defaults(action=restore)
     args: Final = parser.parse_args()
