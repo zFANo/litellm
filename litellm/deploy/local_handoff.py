@@ -24,7 +24,7 @@ from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.local_catalog import sources, validate_local_catalog
 from litellm.proxy.common_utils.local_subscriptions import registrations
-from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE
+from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE, PREFIX
 from litellm.proxy.common_utils.subscription_usage import SETTINGS, Settings
 
 HOST: Final = "127.0.0.1"
@@ -270,20 +270,41 @@ def snapshot(args: argparse.Namespace, box: SecretBox) -> None:
     )
 
 
-def rebind(db: psycopg.Connection, archive: Archive, service: Path, default: str) -> None:
+def rebind(
+    db: psycopg.Connection, archive: Archive, service: Path, default: str, *, block_reserves: bool = True
+) -> int:
     private: Final = service / "private"
     source: Final = service / "model-sync-sources.json"
     before: Final = sources(source, archive.private)
     target: Final = sources(source.with_suffix(".next"), private)
     db.execute('LOCK TABLE "LiteLLM_ProxyModelTable" IN ACCESS EXCLUSIVE MODE')
+    # Only the isolated rollback target may expose the full set to the strict catalog validator.
+    unblocked: set[str] = set()
+    if archive.candidate:
+        unblocked = {
+            row[0]
+            for row in db.execute(
+                """UPDATE "LiteLLM_ProxyModelTable" SET blocked=false
+                   WHERE blocked AND model_id IN (%s || model_name || '-reserve-api-200',
+                                                 %s || model_name || '-reserve-api-100')
+                   RETURNING model_id""",
+                (PREFIX, PREFIX),
+            )
+        }
     routes: Final = validate_local_catalog(
         db, before, private, default, legacy=not archive.candidate, bound_private=archive.private
     )
+    reserves: Final = {
+        identifier
+        for identifier, route in routes.items()
+        if "litellm_credential_name" in route.params and not route.alias.endswith("-api")
+    }
+    require(not unblocked or unblocked == reserves, "Partial reserve block")
     for identifier, route in routes.items():
         if "chatgpt_auth_file" in route.params:
             field = "chatgpt_auth_file"
             value = str(private / Path(str(route.params[field])).relative_to(archive.private))
-        elif not route.alias.endswith("-api"):
+        elif identifier in reserves:
             field = "api_base"
             value = DISABLED_BASE
         else:
@@ -301,6 +322,15 @@ def rebind(db: psycopg.Connection, archive: Archive, service: Path, default: str
                 (Jsonb({field: encrypt_value_helper(value)}), identifier),
             )
     validate_local_catalog(db, target, private, default, legacy=archive.candidate)
+    if archive.candidate or not block_reserves:
+        return 0
+    blocked: Final = db.execute(
+        """UPDATE "LiteLLM_ProxyModelTable" SET blocked=true
+           WHERE model_id=ANY(%s) AND blocked IS NOT TRUE""",
+        (sorted(reserves),),
+    )
+    require(blocked.rowcount == len(reserves), "Incomplete reserve block")
+    return blocked.rowcount
 
 
 def materialize(archive: Archive, root: Path) -> Path:
@@ -403,7 +433,7 @@ def restore(args: argparse.Namespace, box: SecretBox) -> None:
                     if restored.get(name) != archive.checks.get(name)
                 }
                 raise ValueError("Mismatch in " + ",".join(sorted(differences)))
-            rebind(db, archive, service, args.desktop_default)
+            blocked = rebind(db, archive, service, args.desktop_default, block_reserves=not args.enable_reserve_api)
         source: Final = service / "model-sync-sources.json"
         source.rename(service / "model-sync-sources.original.json")
         source.with_suffix(".next").rename(source)
@@ -414,6 +444,7 @@ def restore(args: argparse.Namespace, box: SecretBox) -> None:
         "verified": len(restored),
         "port": args.port,
         "target": "legacy" if archive.candidate else "candidate",
+        "blocked_reserves": blocked,
     }
     write(root / "verified.json", json.dumps(record).encode())
     sys.stdout.write(json.dumps(record) + "\n")
@@ -438,6 +469,9 @@ def main() -> None:
     recover: Final = actions.add_parser("restore")
     recover.add_argument("--target", type=Path, required=True)
     recover.add_argument("--desktop-default", required=True)
+    recover.add_argument(
+        "--enable-reserve-api", action="store_true", help="Keep candidate reserve placeholders unblocked"
+    )
     recover.set_defaults(action=restore)
     args: Final = parser.parse_args()
     try:
