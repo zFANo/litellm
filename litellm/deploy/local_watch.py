@@ -69,6 +69,7 @@ def same_state(batch: Path, box: SecretBox) -> bool:
         and before["checks"]
         and before["files"]
         and after["created"] > before["created"]
+        and before.get("auth_mtimes") == after.get("auth_mtimes")
         and all(before[name] == after[name] for name in fields)
     )
 

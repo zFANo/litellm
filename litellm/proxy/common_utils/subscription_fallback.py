@@ -83,9 +83,14 @@ class SubscriptionFallback(CustomLogger):
     def allowed(
         self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None = None
     ) -> bool:
-        if self.paused(identifier, params):
+        if not self.route_allowed(identifier, group, params, call_type):
             return False
-        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, params):
+        return not self.usage or not self.usage.api or self.usage.api.allowed(identifier, params)
+
+    def route_allowed(
+        self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None
+    ) -> bool:
+        if self.paused(identifier, params):
             return False
         if self.destination is None:
             return params.get("api_base") != DISABLED_BASE and "-reserve-api-" not in identifier
@@ -148,28 +153,27 @@ class SubscriptionFallback(CustomLogger):
         metadata: Final = as_str_mapping(kwargs.get("litellm_metadata")) or {}
         routing: Final = as_str_mapping(kwargs.get("metadata")) or {}
         group: Final = metadata.get("model_group", routing.get("model_group"))
-        if not self.allowed(identifier, group, kwargs, call_type):
+        if not self.route_allowed(identifier, group, kwargs, call_type):
             # A rejected attempt can itself trigger the next order. Invalidate the
             # pair before returning control to the router on an identity mismatch.
             if isinstance(group, str) and group in self.aliases:
                 for plan in PLANS:
                     self.limited_until.pop(f"{PREFIX}{group}-pro-{plan}", None)
             raise PermissionError("Subscription fallback denied")
-        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, kwargs, send=True):
-            raise PermissionError("API credit unavailable")
         route: Final = self.routes.get(identifier)
-        if route is None:
-            return None
-        if "chatgpt_auth_file" in route.params:
+        if route and "chatgpt_auth_file" in route.params:
             # Retrying a previously limited subscription invalidates stale evidence even on cancellation.
             self.limited_until.pop(identifier, None)
-        if route.params.get("api_base") == DISABLED_BASE:
-            if call_type in (CallTypes.anthropic_messages, CallTypes.acompletion):
-                return None
+        reserve: Final = route is not None and route.params.get("api_base") == DISABLED_BASE
+        bridge: Final = call_type in (CallTypes.anthropic_messages, CallTypes.acompletion)
+        if reserve and not bridge:
             if self not in litellm.callbacks or kwargs.get("custom_llm_provider") != "openai":
                 raise PermissionError("Reserve destination unavailable")
             if call_type != CallTypes.aresponses:
                 raise PermissionError("Unsupported reserve operation")
+        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, kwargs, send=not bridge):
+            raise PermissionError("API credit unavailable")
+        if reserve and not bridge:
             return {**kwargs, "api_base": self.destination}
         return None
 

@@ -102,3 +102,25 @@ def test_failed_stream_debits_and_blocks_at_send_time(credits: ApiCredits) -> No
     assert credits.status()[0]["spent"] == "0.31"
     with pytest.raises(PermissionError):
         asyncio.run(guard.async_pre_call_deployment_hook(data, CallTypes.aresponses))
+
+
+@pytest.mark.parametrize("bridge", [CallTypes.acompletion, CallTypes.anthropic_messages])
+def test_only_the_upstream_call_is_pending(credits: ApiCredits, bridge: CallTypes) -> None:
+    guard: Final = SubscriptionFallback((), None)
+    guard.usage = credits.usage
+    model: Final = PREFIX + "one-api-200"
+    params: Final = {"model_info": {"id": model}, "litellm_credential_name": "first", "litellm_call_id": "outer"}
+    assert credits.reset(config(credits))
+    asyncio.run(guard.async_pre_call_deployment_hook(params, bridge))
+    assert credits.status()[0]["pending"] == 0
+    with pytest.raises(PermissionError):
+        asyncio.run(guard.async_pre_call_deployment_hook({**params, "api_key": "different"}, CallTypes.aresponses))
+    assert credits.status()[0]["pending"] == 0
+    inner: Final = {**params, "litellm_call_id": "inner"}
+    asyncio.run(guard.async_pre_call_deployment_hook(inner, CallTypes.aresponses))
+    assert credits.status()[0]["pending"] == 1
+    credits.settle("inner", model, 0.30)
+    assert credits.status()[0]["pending"] == 0
+    assert not guard.allowed(model, None, params)
+    with pytest.raises(PermissionError):
+        asyncio.run(guard.async_pre_call_deployment_hook(params, bridge))

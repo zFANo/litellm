@@ -43,8 +43,10 @@ class Credit(BaseModel, frozen=True, strict=True, extra="forbid"):
         return max(Decimal(0), self.initial - self.spent)
 
 
-def identity(name: str) -> str | None:
+def identity(name: str, supplied: object = None) -> str | None:
     key: Final = CredentialAccessor.get_credential_values(name).get("api_key")
+    if supplied and supplied != key:
+        return None
     return hashlib.sha256(key.encode()).hexdigest() if isinstance(key, str) and key else None
 
 
@@ -107,10 +109,8 @@ class ApiCredits:
             return False
         if not isinstance(name, str) or name not in self.names.values():
             return True
-        key: Final = identity(name)
-        if not key or (
-            params.get("api_key") and params["api_key"] != CredentialAccessor.get_credential_values(name).get("api_key")
-        ):
+        key: Final = identity(name, params.get("api_key"))
+        if not key:
             return False
         credit: Final = self.usage.settings.credits.get(key)
         if not credit:
@@ -136,6 +136,8 @@ class ApiCredits:
                 return
 
     def logged(self, kwargs: Mapping[str, object]) -> None:
+        if not self.usage.settings.credits:
+            return
         log: Final = as_str_mapping(kwargs.get("standard_logging_object")) or {}
         self.settle(kwargs.get("litellm_call_id"), log.get("model_id"), log.get("response_cost"))
 

@@ -50,6 +50,7 @@ class Archive(BaseModel, frozen=True):
     digest: str
     files: dict[str, str]
     modes: dict[str, int]
+    auth_mtimes: dict[str, int] | None = None
     checks: dict[str, str]
     locale: str
     ctype: str
@@ -87,11 +88,14 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
         paths[SETTINGS] = limits
     for identifier in registrations(private):
         folder: Final = Path("subscriptions") / identifier
-        for filename in ("registration.json", "auth.json", "auth.refresh.json"):
+        for filename in ("registration.json", "auth.json"):
             relative: Final = folder / filename
-            source_file: Final = private / relative
-            if filename != "auth.refresh.json" or source_file.exists() or source_file.is_symlink():
-                paths[str(relative)] = source_file
+            paths[str(relative)] = private / relative
+    for name in tuple(paths):
+        if Path(name).name == "auth.json":
+            status: Final = paths[name].with_suffix(".refresh.json")
+            if status.exists() or status.is_symlink():
+                paths[str(status.relative_to(private))] = status
     files: Final[dict[str, str]] = {}
     modes: Final[dict[str, int]] = {}
     for name, path in paths.items():
@@ -101,17 +105,27 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
             "Unsafe snapshot input",
         )
         modes[name] = stat.S_IMODE(info.st_mode)
-        if name.startswith("subscriptions/") or name in (
-            *AUTH,
-            *PASSWORDS,
-            ".gateway-token",
-            "desktop-key",
-            "messages-key",
-            SETTINGS,
+        if (
+            name.startswith("subscriptions/")
+            or name.endswith("/auth.refresh.json")
+            or name
+            in (
+                *AUTH,
+                *PASSWORDS,
+                ".gateway-token",
+                "desktop-key",
+                "messages-key",
+                SETTINGS,
+            )
         ):
             require(not modes[name] & 0o077 and bool(read_private(path).strip()), "Invalid private input")
         files[name] = base64.b64encode(path.read_bytes()).decode()
     return files, modes
+
+
+def auth_mtimes(private: Path, files: dict[str, str]) -> dict[str, int]:
+    # ManagedAuthenticator ties refresh state to the credential file's exact revision.
+    return {name: (private / name).lstat().st_mtime_ns for name in files if name.endswith("/auth.json")}
 
 
 def database_checks(db: psycopg.Connection) -> dict[str, str]:
@@ -221,6 +235,7 @@ def snapshot(args: argparse.Namespace, box: SecretBox) -> None:
     root: Final = args.root.resolve(strict=True)
     private: Final = root / SERVICE / "private"
     files, modes = collect(root, args.config_home, args.candidate)
+    revisions: Final = auth_mtimes(private, files)
     password: Final = read_private(private / "postgres-app-password").strip()
     with connect(args.port, args.database, args.owner, password) as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -247,6 +262,7 @@ def snapshot(args: argparse.Namespace, box: SecretBox) -> None:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         require(checks == database_checks(db), "Source changed during snapshot")
     require((files, modes) == collect(root, args.config_home, args.candidate), "Private files changed")
+    require(revisions == auth_mtimes(private, files), "Authorization revision changed")
     archive: Final = Archive(
         created=datetime.now(timezone.utc).isoformat(),
         database=args.database,
@@ -258,6 +274,7 @@ def snapshot(args: argparse.Namespace, box: SecretBox) -> None:
         digest=hashlib.sha256(dump).hexdigest(),
         files=files,
         modes=modes,
+        auth_mtimes=revisions,
         checks=checks,
         locale=row[0],
         ctype=row[1],
@@ -331,6 +348,10 @@ def materialize(archive: Archive, root: Path) -> Path:
         else:
             path = private / name
         write(path, base64.b64decode(encoded, validate=True))
+        if archive.auth_mtimes and name in archive.auth_mtimes:
+            revision: Final = archive.auth_mtimes[name]
+            os.utime(path, ns=(revision, revision))
+            require(path.stat().st_mtime_ns == revision, "Authorization revision mismatch")
     if archive.candidate:
         write(private / "codex-gateway.key", (private / "desktop-key").read_bytes())
         write(root / "claude-code-gpt/private/gateway.key", (private / "messages-key").read_bytes())
