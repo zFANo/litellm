@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { createApiClient, ApiError } from "@/lib/http/client";
 import { Button } from "@/components/ui/button";
@@ -33,8 +33,23 @@ function timestamp(seconds: number | null) {
 
 const client = createApiClient({ getBaseUrl: () => "", fetchImpl: globalThis.fetch });
 
-export default function SubscriptionPanel() {
+function LimitForm({
+  item,
+  busy,
+  onEdit,
+  onSave,
+}: {
+  item: Subscription;
+  busy: boolean;
+  onEdit: () => void;
+  onSave: (limits: Record<string, number>, previous: Record<string, number>) => void;
+}) {
   const { t } = useTranslation("translation", { keyPrefix: "subscriptionLimits" });
+  const [draft, setDraft] = useState<Record<number, string>>({});
+  const previous = Object.fromEntries(item.usage.map(({ seconds, limit }) => [seconds, limit]));
+  const limits = Object.fromEntries(item.usage.map(({ seconds, limit }) => [seconds, Number(draft[seconds] ?? limit)]));
+  const changed = item.usage.some(({ seconds, limit }) => limits[seconds] !== limit);
+  const valid = Object.values(limits).every((value) => Number.isInteger(value) && value >= 1 && value <= 100);
 
   function duration(seconds: number) {
     if (seconds === 604800) return t("week");
@@ -42,6 +57,63 @@ export default function SubscriptionPanel() {
     if (seconds % 60 === 0) return t("minutes", { value: seconds / 60 });
     return t("seconds", { value: seconds });
   }
+
+  return (
+    <form
+      className="flex flex-wrap items-end gap-x-6 gap-y-2 pb-2"
+      aria-label={t("form", { name: item.name })}
+      onChange={onEdit}
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (changed && valid && !busy) onSave(limits, previous);
+      }}
+    >
+      {item.usage.map(({ seconds, used, limit }) => (
+        <div key={seconds} className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 tabular-nums">
+          <div>
+            <span className="font-medium">{duration(seconds)}</span>{" "}
+            {t("used", { value: used === null ? "—" : used + "%" })}
+            {used !== null && !item.usage_failed && (
+              <p className="text-muted-foreground">
+                {used >= limit
+                  ? t("reached", { limit })
+                  : t("remaining", { value: Number((limit - used).toPrecision(12)), limit })}
+              </p>
+            )}
+          </div>
+          <label className="flex items-center gap-1">
+            {t("limit")}
+            <Input
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={100}
+              required
+              readOnly={busy}
+              name={String(seconds)}
+              value={draft[seconds] ?? limit}
+              onChange={(event) => setDraft({ ...draft, [seconds]: event.target.value })}
+              className="w-20"
+              aria-label={item.name + " " + duration(seconds) + " " + t("limit")}
+            />
+            %
+          </label>
+        </div>
+      ))}
+      <Button type="submit" variant="outline" disabled={busy || !changed || !valid}>
+        {t("save")}
+      </Button>
+      {!valid && (
+        <span role="alert" className="text-destructive">
+          {t("invalid")}
+        </span>
+      )}
+    </form>
+  );
+}
+
+export default function SubscriptionPanel() {
+  const { t } = useTranslation("translation", { keyPrefix: "subscriptionLimits" });
   const [status, setStatus] = useState<Status>();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -67,14 +139,19 @@ export default function SubscriptionPanel() {
         if (action === "/start") setName("");
         if (action === "/sync") setMessage(t("synced"));
         else if (action === "/limits" || action === "/reserve") setMessage(t("saved"));
-        else if (action) setMessage("");
+        else setMessage("");
       } catch (error) {
         if (controller.signal.aborted) return;
         if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          setMessage("");
           setStatus(undefined);
           return;
         }
-        setMessage(error instanceof ApiError && error.status === 409 ? error.message : t("failed"));
+        if (error instanceof ApiError && error.status === 409) {
+          setMessage(action === "/limits" ? t("conflict") : error.message);
+        } else {
+          setMessage(t("failed"));
+        }
       } finally {
         if (active.current === controller) {
           active.current = null;
@@ -102,16 +179,17 @@ export default function SubscriptionPanel() {
     return () => window.clearInterval(timer);
   }, [request, waiting, publishing]);
 
-  function saveLimits(event: FormEvent<HTMLFormElement>, id: string) {
-    event.preventDefault();
-    const limits = Object.fromEntries(
-      Array.from(new FormData(event.currentTarget), ([key, value]) => [key, Number(value)]),
-    );
-    void request("/limits", { id, limits });
-  }
-
   const canAdd = !waiting && !publishing && job?.state !== "retry";
-  if (!status) return null;
+  if (!status) {
+    return message ? (
+      <div role="alert" className="flex flex-wrap items-center gap-2 p-2 text-sm">
+        {message}
+        <Button variant="outline" disabled={busy} onClick={() => void request()}>
+          {t("refresh")}
+        </Button>
+      </div>
+    ) : null;
+  }
   return (
     <section aria-label={t("title")} className="flex min-w-0 flex-col gap-3 p-2 text-sm">
       <div className="flex flex-wrap items-center gap-2">
@@ -136,6 +214,7 @@ export default function SubscriptionPanel() {
           </label>
         )}
       </div>
+      {message && <p role="status">{message}</p>}
       <ul className="divide-y border-y">
         {status.subscriptions.map((item) => (
           <li key={item.id} className="flex flex-wrap justify-between gap-2 py-3">
@@ -146,7 +225,7 @@ export default function SubscriptionPanel() {
                   {item.usage_state === "limited" ? t("limited") : t("paused")}
                 </strong>
               )}
-              <p className="text-muted-foreground">{item.models.join(" · ")}</p>
+              <p className="text-muted-foreground">{item.models.join(" · ") || t("noModels")}</p>
             </div>
             <div className="text-muted-foreground tabular-nums">
               <p>
@@ -158,38 +237,13 @@ export default function SubscriptionPanel() {
             </div>
             <div className="w-full">
               {item.usage.length > 0 && (
-                <form
-                  className="flex flex-wrap items-center gap-x-6 gap-y-2 pb-1"
-                  aria-label={t("form", { name: item.name })}
-                  onSubmit={(event) => saveLimits(event, item.id)}
-                >
-                  {item.usage.map(({ seconds, used, limit }) => (
-                    <div key={seconds} className="flex flex-wrap items-center gap-2 tabular-nums">
-                      <span>
-                        {duration(seconds)} {t("used", { value: used === null ? "—" : used + "%" })}
-                      </span>
-                      <label className="flex items-center gap-1">
-                        {t("limit")}
-                        <Input
-                          key={limit}
-                          type="number"
-                          inputMode="numeric"
-                          min={1}
-                          max={100}
-                          required
-                          name={String(seconds)}
-                          defaultValue={limit}
-                          className="w-20"
-                          aria-label={item.name + " " + duration(seconds) + " " + t("limit")}
-                        />
-                        %
-                      </label>
-                    </div>
-                  ))}
-                  <Button type="submit" variant="outline" disabled={busy}>
-                    {t("save")}
-                  </Button>
-                </form>
+                <LimitForm
+                  key={item.usage.map(({ seconds, limit }) => `${seconds}=${limit}`).join(",")}
+                  item={item}
+                  busy={busy}
+                  onEdit={() => setMessage("")}
+                  onSave={(limits, previous) => void request("/limits", { id: item.id, limits, previous })}
+                />
               )}
               <p className="text-muted-foreground">
                 {item.usage_updated ? t("updated", { time: timestamp(item.usage_updated) }) : t("pending")}
@@ -250,7 +304,6 @@ export default function SubscriptionPanel() {
           </Button>
         </form>
       )}
-      {message && <p role="status">{message}</p>}
     </section>
   );
 }

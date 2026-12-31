@@ -1,8 +1,12 @@
 import asyncio
 from pathlib import Path
+from typing import Final
 
 import pytest
 
+from litellm.llms.chatgpt.authenticator import register_file_authenticator
+from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator
+from litellm.proxy.common_utils import provider_cache
 from litellm.proxy.common_utils.subscription_fallback import PREFIX, SubscriptionFallback
 from litellm.proxy.common_utils.subscription_usage import Settings, SubscriptionUsage, Usage
 from litellm.types.utils import CallTypes
@@ -10,6 +14,45 @@ from litellm.types.utils import CallTypes
 
 def window(seconds: int, used: float) -> dict[str, object]:
     return {"limit_window_seconds": seconds, "used_percent": used, "reset_at": 2000000000}
+
+
+def test_restart_keeps_exhausted_account_paused_until_usage_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auth: Final = tmp_path / "chatgpt-pro-200" / "auth.json"
+    auth.parent.mkdir()
+    auth.write_text('{"account_id":"first"}')
+    auth.chmod(0o600)
+    register_file_authenticator(ManagedAuthenticator(auth))
+
+    async def exhausted() -> dict[str, float]:
+        return {"604800": 100.0}
+
+    monkeypatch.setattr(provider_cache, "time", lambda: 1000)
+    asyncio.run(
+        provider_cache.query(tmp_path, "usage", "first", provider_cache.Observation[dict[str, float]], exhausted)
+    )
+    warm: Final = SubscriptionUsage(tmp_path)
+    account: Final = warm.register(auth)
+    assert warm.state(account) == "limited"
+    monkeypatch.setattr(provider_cache, "time", lambda: 1000 + provider_cache.INTERVAL)
+    expired: Final = SubscriptionUsage(tmp_path)
+    expired.register(auth)
+    assert expired.state(account) == "paused"
+    assert expired.status(account)["usage"] == [{"seconds": 604800, "used": 100.0, "limit": 100}]
+
+
+def test_stale_form_cannot_overwrite_a_new_limit(tmp_path: Path) -> None:
+    usage: Final = SubscriptionUsage(tmp_path)
+    account: Final = usage.register(tmp_path / "chatgpt-pro-200/auth.json")
+    usage.samples[account] = {"18000": 10, "604800": 74}
+    previous: Final = {"18000": 100, "604800": 100}
+    limits: Final = {"18000": 91, "604800": 73}
+    usage.configure({"id": account, "limits": limits, "previous": previous})
+    with pytest.raises(ValueError, match="changed"):
+        usage.configure({"id": account, "limits": {"18000": 92, "604800": 100}, "previous": previous})
+    assert usage.state(account) == "limited"
+    assert SubscriptionUsage(tmp_path).settings.accounts == {account: limits}
 
 
 def test_duration_survives_reordering_and_early_reset(tmp_path: Path) -> None:

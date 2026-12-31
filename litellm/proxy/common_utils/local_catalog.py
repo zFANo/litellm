@@ -592,12 +592,23 @@ def register_catalog(
             raise HTTPException(403, "Administrator required")
         return await run_sync(apply)
 
+    from litellm.proxy.common_utils import local_subscriptions
+
+    onboarding: Final = local_subscriptions.Onboarding(dsn, private.absolute(), port, lock)
+
     async def run_sync(apply: bool) -> dict[str, object]:
         if lock.locked():
             raise HTTPException(409, "Catalog sync already running")
         async with lock:
             # A disconnected caller must not abandon a committing database thread before publication.
-            task: Final = asyncio.create_task(synchronize(dsn, path, private, default, port, apply, guard))
+            async def publish() -> dict[str, object]:
+                result: Final = await synchronize(dsn, path, private, default, port, apply, guard)
+                if apply and result["desktop_before"] != result["desktop_after"]:
+                    async with onboarding.status_lock:
+                        onboarding.checked_at = float("-inf")
+                return result
+
+            task: Final = asyncio.create_task(publish())
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
@@ -610,8 +621,7 @@ def register_catalog(
             except Exception:
                 raise HTTPException(503, "Cannot synchronize local catalog") from None
 
-    from litellm.proxy.common_utils import local_subscriptions
-
     policy: Final = guard or SubscriptionFallback((), None)
-    policy.usage = local_subscriptions.mount(app, dsn, private.absolute(), port, lock, run_sync, guard is not None)
+    local_subscriptions.mount(app, onboarding, run_sync, guard is not None)
+    policy.usage = onboarding.usage
     mount(app, policy)

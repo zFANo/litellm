@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, JsonValue
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _replace, read_private
-from litellm.proxy.common_utils.provider_cache import Observation, query
+from litellm.proxy.common_utils.provider_cache import Observation, cached, query
 
 Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
 USAGE_URL: Final = "https://chatgpt.com/backend-api/wham/usage"
@@ -20,6 +20,11 @@ SETTINGS: Final = "subscription-limits.json"
 Limit = Annotated[int, Field(ge=1, le=100)]
 Duration = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]
 State = Literal["ok", "limited", "paused"]
+UsageSample = Observation[dict[Duration, Percent]]
+
+
+class LimitsChanged(ValueError):
+    pass
 
 
 class Settings(BaseModel, frozen=True, strict=True, extra="forbid"):
@@ -30,6 +35,7 @@ class Settings(BaseModel, frozen=True, strict=True, extra="forbid"):
 class Update(BaseModel, frozen=True, strict=True, extra="forbid"):
     id: str
     limits: dict[Duration, Limit] = Field(min_length=1)
+    previous: dict[Duration, Limit] | None = None
 
 
 class Window(BaseModel, frozen=True, strict=True):
@@ -71,7 +77,21 @@ class SubscriptionUsage:
     def register(self, path: Path) -> str:
         identifier: Final = path.parent.name
         self.paths[identifier] = path
+        auth: Final = get_cached_authenticator(str(path))
+        if isinstance(auth, ManagedAuthenticator):
+            _, sample = cached(self.path.parent, "usage", auth.account, UsageSample)
+            if sample:
+                self.observe(identifier, sample)
         return identifier
+
+    def observe(self, identifier: str, sample: UsageSample) -> None:
+        if sample.value and sample.updated is not None:
+            self.samples[identifier] = sample.value
+            self.updated[identifier] = sample.updated
+        if not sample.value or sample.attempted != sample.updated or not sample.fresh():
+            self.failed.add(identifier)
+        else:
+            self.failed.discard(identifier)
 
     def save(self, settings: Settings) -> None:
         payload: Final[dict[str, JsonValue]] = settings.model_dump(mode="json")
@@ -80,8 +100,14 @@ class SubscriptionUsage:
 
     def configure(self, body: object) -> None:
         update: Final = Update.model_validate(body)
-        if update.id not in self.paths or update.limits.keys() != self.windows(update.id):
-            raise ValueError("Usage windows changed")
+        if update.id not in self.paths:
+            raise ValueError("Unknown subscription")
+        windows: Final = self.windows(update.id)
+        caps: Final = self.settings.accounts.get(update.id, {})
+        if update.limits.keys() != windows or (
+            update.previous is not None and update.previous != {key: caps.get(key, 100) for key in windows}
+        ):
+            raise LimitsChanged("Usage windows or limits changed")
         accounts: Final = {**self.settings.accounts, update.id: update.limits}
         self.save(Settings(accounts=accounts, reserve_on_limit=self.settings.reserve_on_limit))
 
@@ -128,15 +154,10 @@ class SubscriptionUsage:
                 response: Final = await client.get(USAGE_URL, headers=headers)
                 return Usage.model_validate_json(response.raise_for_status().content).percentages()
 
-            sample = await query(self.path.parent, "usage", auth.account, Observation[dict[Duration, Percent]], fetch)
-            if sample.value and sample.updated is not None:
-                self.samples[identifier] = sample.value
-                self.updated[identifier] = sample.updated
-            sample.current()
+            sample: Final = await query(self.path.parent, "usage", auth.account, UsageSample, fetch)
+            self.observe(identifier, sample)
         except Exception:
             self.failed.add(identifier)
-            return
-        self.failed.discard(identifier)
 
     async def refresh(self) -> None:
         if self.lock.locked():

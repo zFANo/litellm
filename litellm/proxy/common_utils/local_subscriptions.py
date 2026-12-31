@@ -24,7 +24,7 @@ from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
 from litellm.proxy.common_utils import local_catalog as catalog
 from litellm.proxy.common_utils.subscription_routes import JOB_ID, PLANS, auth_file, subscription_account
-from litellm.proxy.common_utils.subscription_usage import Settings, SubscriptionUsage
+from litellm.proxy.common_utils.subscription_usage import LimitsChanged, Settings, SubscriptionUsage
 
 AUTHORIZATION_SECONDS = 15 * 60
 DEVICE_RETRY_SECONDS = oauth.DEVICE_CODE_COOLDOWN_SECONDS
@@ -136,29 +136,36 @@ class Route:
 
 
 def routes(dsn: str, private: Path) -> list[Route]:
+    desktop: Final = catalog.hash_token(read_private(private / "desktop-key").strip())
     with catalog.connect(dsn) as db:
-        rows = db.execute("""
+        rows = db.execute(
+            """
             SELECT m.model_id, m.model_name, m.model_info->>'local_subscription_id',
-                   m.model_info->>'subscription_label', extract(epoch FROM max(s."startTime"))
+                   m.model_info->>'subscription_label', extract(epoch FROM max(s."startTime")),
+                   EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" k
+                           WHERE k.token=%s AND k.blocked IS NOT TRUE
+                           AND (k.expires IS NULL OR k.expires>now()) AND m.model_name=ANY(k.models))
             FROM "LiteLLM_ProxyModelTable" m
             LEFT JOIN "LiteLLM_SpendLogs" s ON s.model_id=m.model_id AND s.status='success'
             WHERE m.blocked IS NOT TRUE AND (m.model_id LIKE 'local-codex-auto-%%-pro-%%'
                 OR m.model_info->>'local_subscription_provider'='chatgpt')
             GROUP BY m.model_id ORDER BY m.model_name
-        """).fetchall()
+        """,
+            (desktop,),
+        ).fetchall()
     result = []
     for plan in PLANS:
         path = private / auth_file(plan)
         matches = [r for r in rows if subscription_account(r[0]) == path.parent.name]
         used = max((float(r[4]) for r in matches if r[4]), default=None)
-        result.append(Route(path, f"ChatGPT Pro {plan}", [r[1] for r in matches], used))
-    for _, alias, identifier, label, stamp in rows:
+        result.append(Route(path, f"ChatGPT Pro {plan}", [r[1] for r in matches if r[5]], used))
+    for _, alias, identifier, label, stamp, granted in rows:
         if identifier and JOB_ID.fullmatch(identifier):
             result.append(
                 Route(
                     private / "subscriptions" / identifier / "auth.json",
                     label or alias,
-                    [alias],
+                    [alias] if granted else [],
                     float(stamp) if stamp else None,
                 )
             )
@@ -208,13 +215,13 @@ class Onboarding:
         self.status_lock = asyncio.Lock()
         self.usage = SubscriptionUsage(private)
         for route in self.rows:
-            self.usage.register(route.path)
             if route.path.parent.parent == self.directory:
                 oauth.register_file_authenticator(ManagedAuthenticator(route.path))
+            self.usage.register(route.path)
 
     async def statuses(self):
         async with self.status_lock:
-            if time.monotonic() - self.checked_at >= 300:
+            if not self.route_lock.locked() and time.monotonic() - self.checked_at >= 300:
                 self.rows = await asyncio.to_thread(routes, self.dsn, self.private)
                 self.checked_at = time.monotonic()
             return [self.status(row) for row in self.rows]
@@ -433,11 +440,11 @@ class Onboarding:
                     raise OnboardingError("无法识别的模型。")
                 alias = subscription_alias(model, job.id)
                 identifier = f"local-subscription-{job.id}"
+                await asyncio.to_thread(self.insert, job, model, alias, identifier, tokens, before)
                 oauth.register_file_authenticator(auth)
                 self.usage.register(source.parent / "auth.json")
                 async with httpx.AsyncClient(trust_env=False, timeout=8) as usage_client:
                     await self.usage.poll(usage_client, job.id)
-                await asyncio.to_thread(self.insert, job, model, alias, identifier, tokens, before)
                 if identifier not in await catalog.reload_catalog(tokens):
                     raise OnboardingError("等待网关加载路由。")
                 async with httpx.AsyncClient(trust_env=False, timeout=12) as client:
@@ -462,19 +469,15 @@ class Onboarding:
 
 def mount(
     app: FastAPI,
-    dsn: str,
-    private: Path,
-    port: int,
-    lock: asyncio.Lock,
+    onboarding: Onboarding,
     sync: Callable[[bool], Awaitable[dict[str, object]]],
     reserve_available: bool,
-) -> SubscriptionUsage:
+) -> None:
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
-    onboarding = Onboarding(dsn, private, port, lock)
     usage = onboarding.usage
-    origin = f"http://127.0.0.1:{port}"
+    origin = f"http://127.0.0.1:{onboarding.port}"
 
     async def owner(request: Request):
         if not request.client or request.client.host != "127.0.0.1" or request.headers.get("host") != origin[7:]:
@@ -524,7 +527,6 @@ def mount(
         try:
             if action == "sync":
                 await sync(True)
-                onboarding.checked_at = float("-inf")
             elif action == "refresh":
                 await usage.refresh()
             elif action in ("start", "cancel", "retry", "limits", "reserve"):
@@ -554,6 +556,8 @@ def mount(
                         onboarding.retry(current)
             elif action:
                 raise HTTPException(404)
+        except LimitsChanged as exc:
+            raise HTTPException(409, str(exc)) from None
         except ValueError:
             raise HTTPException(400, "Invalid subscription settings") from None
         except OnboardingError as exc:
@@ -569,5 +573,3 @@ def mount(
             },
             headers={"Cache-Control": "no-store"},
         )
-
-    return usage
