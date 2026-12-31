@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, JsonValue
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _replace, read_private
+from litellm.proxy.common_utils.api_credit import ApiCredits, Credit
 from litellm.proxy.common_utils.provider_cache import Observation, cached, query
 
 Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
@@ -28,6 +29,7 @@ class LimitsChanged(ValueError):
 
 
 class Settings(BaseModel, frozen=True, strict=True, extra="forbid"):
+    credits: dict[str, Credit] = Field(default_factory=dict)
     accounts: dict[str, dict[Duration, Limit]] = Field(default_factory=dict)
     reserve_on_limit: bool = False
 
@@ -73,6 +75,7 @@ class SubscriptionUsage:
         self.updated: dict[str, float] = {}
         self.failed: set[str] = set()
         self.lock = asyncio.Lock()
+        self.api: ApiCredits | None = None
 
     def register(self, path: Path) -> str:
         identifier: Final = path.parent.name
@@ -109,7 +112,7 @@ class SubscriptionUsage:
         ):
             raise LimitsChanged("Usage windows or limits changed")
         accounts: Final = {**self.settings.accounts, update.id: update.limits}
-        self.save(Settings(accounts=accounts, reserve_on_limit=self.settings.reserve_on_limit))
+        self.save(self.settings.model_copy(update={"accounts": accounts}))
 
     def windows(self, identifier: str) -> set[str]:
         return self.samples.get(identifier, {}).keys() | self.settings.accounts.get(identifier, {}).keys()
@@ -170,3 +173,5 @@ class SubscriptionUsage:
         while True:
             await self.refresh()
             await asyncio.sleep(300)
+            if self.api:
+                await self.api.reconcile()

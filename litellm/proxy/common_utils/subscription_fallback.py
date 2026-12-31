@@ -6,7 +6,8 @@ import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Final, Literal
+from datetime import datetime
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -31,6 +32,8 @@ def deployment_id(data: Mapping[str, object]) -> str:
 
 
 class SubscriptionFallback(CustomLogger):
+    runs_on_no_log_requests: ClassVar[bool] = True
+
     def __init__(
         self, lines: tuple[Line, ...], port: int | Literal["openai"] | None, clock: Callable[[], float] = time.monotonic
     ) -> None:
@@ -81,6 +84,8 @@ class SubscriptionFallback(CustomLogger):
         self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None = None
     ) -> bool:
         if self.paused(identifier, params):
+            return False
+        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, params):
             return False
         if self.destination is None:
             return params.get("api_base") != DISABLED_BASE and "-reserve-api-" not in identifier
@@ -150,6 +155,8 @@ class SubscriptionFallback(CustomLogger):
                 for plan in PLANS:
                     self.limited_until.pop(f"{PREFIX}{group}-pro-{plan}", None)
             raise PermissionError("Subscription fallback denied")
+        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, kwargs, send=True):
+            raise PermissionError("API credit unavailable")
         route: Final = self.routes.get(identifier)
         if route is None:
             return None
@@ -165,6 +172,14 @@ class SubscriptionFallback(CustomLogger):
                 raise PermissionError("Unsupported reserve operation")
             return {**kwargs, "api_base": self.destination}
         return None
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        if self.usage and self.usage.api:
+            self.usage.api.logged(kwargs)
+
+    async_log_failure_event = async_log_success_event
 
     async def async_post_call_failure_deployment_hook(
         self,
@@ -202,6 +217,8 @@ def mount(app: FastAPI, guard: SubscriptionFallback) -> None:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[object]:
         async with original(application) as state:
+            if guard.usage and guard.usage.api:
+                await guard.usage.api.reconcile()
             litellm.logging_callback_manager.add_litellm_callback(guard)
             if guard not in litellm.callbacks:
                 raise RuntimeError("Subscription fallback guard unavailable")

@@ -20,7 +20,120 @@ interface Subscription {
   last_used: number | null;
 }
 
+interface ApiCredit {
+  name: string;
+  plan: string;
+  revision: string | null;
+  total: string | null;
+  initial: string | null;
+  spent: string | null;
+  remaining: string | null;
+  pending: number;
+}
+
+function CreditRow({
+  item,
+  busy,
+  onSave,
+}: {
+  item: ApiCredit;
+  busy: boolean;
+  onSave: (total: string, initial: string) => void;
+}) {
+  const { t } = useTranslation("translation", { keyPrefix: "subscriptionLimits" });
+  const [editing, setEditing] = useState(false);
+  const [total, setTotal] = useState(item.total ?? "");
+  const [initial, setInitial] = useState("");
+  const configured = item.total !== null;
+  const exhausted = configured && Number(item.remaining) === 0;
+  const valid =
+    [total, initial].every((value) => /^[0-9]{1,12}(\.[0-9]{1,9})?$/.test(value)) && Number(initial) <= Number(total);
+  const label = configured ? t("resetCredit") : t("setCredit");
+  const invalid = total && initial && !valid;
+  function cancelEdit() {
+    setEditing(false);
+    setInitial("");
+    setTotal(item.total ?? "");
+  }
+
+  return (
+    <li className="flex flex-col gap-2 py-3">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+        <div className="min-w-0 flex-1 basis-48 break-words">
+          <strong>{item.name}</strong> · {item.plan}
+          <p className="text-muted-foreground tabular-nums">
+            {configured
+              ? t("breakdown", { total: item.total, initial: item.initial, spent: item.spent })
+              : t("unlimited")}
+          </p>
+        </div>
+        {configured && (
+          <div className="tabular-nums">
+            <strong className={exhausted ? "text-amber-800 dark:text-amber-300" : ""}>
+              {exhausted ? t("exhausted") : t("balance", { value: item.remaining })}
+            </strong>
+            {item.pending > 0 && <p className="text-muted-foreground">{t("unsettled", { value: item.pending })}</p>}
+          </div>
+        )}
+        {!item.revision
+          ? t("missingKey")
+          : !editing && (
+              <Button variant="outline" disabled={busy} onClick={() => setEditing(true)}>
+                {label}
+              </Button>
+            )}
+      </div>
+      {editing && (
+        <form
+          aria-label={item.name + " " + label}
+          className="flex flex-wrap items-end gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (valid && !busy) onSave(total, initial);
+          }}
+        >
+          <label className="flex min-w-0 flex-col gap-1">
+            {t("freeCredit")}
+            <Input
+              className="w-40"
+              inputMode="decimal"
+              required
+              readOnly={busy}
+              value={total}
+              onChange={(event) => setTotal(event.target.value)}
+            />
+          </label>
+          <label className="flex min-w-0 flex-col gap-1">
+            {t("opening")}
+            <Input
+              className="w-40"
+              inputMode="decimal"
+              required
+              readOnly={busy}
+              value={initial}
+              onChange={(event) => setInitial(event.target.value)}
+            />
+          </label>
+          <Button type="submit" disabled={busy || !valid}>
+            {configured ? t("confirmReset") : t("saveCredit")}
+          </Button>
+          <Button type="button" variant="outline" disabled={busy} onClick={cancelEdit}>
+            {t("dismiss")}
+          </Button>
+          {invalid && (
+            <p role="alert" className="w-full text-destructive">
+              {t("invalidCredit")}
+            </p>
+          )}
+          {configured && <p className="w-full text-muted-foreground">{t("resetNote")}</p>}
+        </form>
+      )}
+    </li>
+  );
+}
+
 interface Status {
+  api_credits: ApiCredit[];
   reserve_available: boolean;
   reserve_on_limit: boolean;
   subscriptions: Subscription[];
@@ -74,10 +187,13 @@ function LimitForm({
             <span className="font-medium">{duration(seconds)}</span>{" "}
             {t("used", { value: used === null ? "—" : used + "%" })}
             {used !== null && !item.usage_failed && (
+              <p>{t("officialLeft", { value: Number((100 - used).toPrecision(12)) })}</p>
+            )}
+            {used !== null && !item.usage_failed && (
               <p className="text-muted-foreground">
                 {used >= limit
                   ? t("reached", { limit })
-                  : t("remaining", { value: Number((limit - used).toPrecision(12)), limit })}
+                  : t("available", { value: Number((limit - used).toPrecision(12)) })}
               </p>
             )}
           </div>
@@ -138,7 +254,7 @@ export default function SubscriptionPanel() {
         setStatus(result);
         if (action === "/start") setName("");
         if (action === "/sync") setMessage(t("synced"));
-        else if (action === "/limits" || action === "/reserve") setMessage(t("saved"));
+        else if (["/limits", "/reserve", "/credit"].includes(action)) setMessage(t("saved"));
         else setMessage("");
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -148,7 +264,8 @@ export default function SubscriptionPanel() {
           return;
         }
         if (error instanceof ApiError && error.status === 409) {
-          setMessage(action === "/limits" ? t("conflict") : error.message);
+          const conflicts: Record<string, string> = { "/limits": t("conflict"), "/credit": t("creditConflict") };
+          setMessage(conflicts[action] ?? error.message);
         } else {
           setMessage(t("failed"));
         }
@@ -172,14 +289,15 @@ export default function SubscriptionPanel() {
   }, [request]);
 
   const job = status?.job;
-  const waiting = job?.state === "waiting" || job?.state === "starting";
-  const publishing = job?.state === "publishing";
+  const jobState = job?.state;
+  const waiting = jobState === "waiting" || jobState === "starting";
+  const publishing = jobState === "publishing";
   useEffect(() => {
     const timer = window.setInterval(() => void request(), waiting || publishing ? 2000 : 300000);
     return () => window.clearInterval(timer);
   }, [request, waiting, publishing]);
 
-  const canAdd = !waiting && !publishing && job?.state !== "retry";
+  const canAdd = !waiting && !publishing && jobState !== "retry";
   if (!status) {
     return message ? (
       <div role="alert" className="flex flex-wrap items-center gap-2 p-2 text-sm">
@@ -303,6 +421,25 @@ export default function SubscriptionPanel() {
             {t("add")}
           </Button>
         </form>
+      )}
+      {status.api_credits?.length > 0 && (
+        <div className="mt-3">
+          <h2 className="text-base font-semibold">{t("credits")}</h2>
+          <p className="mt-1 text-muted-foreground">{t("creditInfo")}</p>
+          <ul className="mt-3 divide-y border-y">
+            {status.api_credits.map((item) => (
+              <CreditRow
+                key={item.name + ":" + item.revision}
+                item={item}
+                busy={busy}
+                onSave={(total, initial) => {
+                  const update = { name: item.name, revision: item.revision, total, initial };
+                  void request("/credit", update);
+                }}
+              />
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   );

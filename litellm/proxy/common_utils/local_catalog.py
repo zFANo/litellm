@@ -19,6 +19,7 @@ from psycopg.types.json import Jsonb
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
+from litellm.proxy.common_utils.api_credit import ApiCredits
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
 from litellm.proxy.common_utils.provider_cache import Observation, query
 from litellm.proxy.common_utils.subscription_fallback import SubscriptionFallback, mount
@@ -577,10 +578,9 @@ def register_catalog(
     if enable_reserve_api and mock_reserve_port is not None:
         raise Conflict("Ambiguous reserve destination")
     destination: Final[int | Literal["openai"] | None] = "openai" if enable_reserve_api else mock_reserve_port
+    lines: Final = sources(path, private)
     guard: Final = (
-        restore_guard(dsn, sources(path, private), destination, private=private, default=default)
-        if destination is not None
-        else None
+        restore_guard(dsn, lines, destination, private=private, default=default) if destination is not None else None
     )
 
     @app.post("/local/catalog/sync", include_in_schema=False)
@@ -595,6 +595,8 @@ def register_catalog(
     from litellm.proxy.common_utils import local_subscriptions
 
     onboarding: Final = local_subscriptions.Onboarding(dsn, private.absolute(), port, lock)
+    names: Final = {line.suffix: line.value for line in lines if line.binding == "litellm_credential_name"}
+    onboarding.usage.api = ApiCredits(onboarding.usage, names, dsn)
 
     async def run_sync(apply: bool) -> dict[str, object]:
         if lock.locked():

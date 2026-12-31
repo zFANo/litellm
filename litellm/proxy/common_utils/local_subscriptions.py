@@ -24,7 +24,7 @@ from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
 from litellm.proxy.common_utils import local_catalog as catalog
 from litellm.proxy.common_utils.subscription_routes import JOB_ID, PLANS, auth_file, subscription_account
-from litellm.proxy.common_utils.subscription_usage import LimitsChanged, Settings, SubscriptionUsage
+from litellm.proxy.common_utils.subscription_usage import LimitsChanged, SubscriptionUsage
 
 AUTHORIZATION_SECONDS = 15 * 60
 DEVICE_RETRY_SECONDS = oauth.DEVICE_CODE_COOLDOWN_SECONDS
@@ -529,7 +529,7 @@ def mount(
                 await sync(True)
             elif action == "refresh":
                 await usage.refresh()
-            elif action in ("start", "cancel", "retry", "limits", "reserve"):
+            elif action in ("start", "cancel", "retry", "limits", "reserve", "credit"):
                 try:
                     body = await request.json()
                 except ValueError:
@@ -538,10 +538,13 @@ def mount(
                     raise HTTPException(400)
                 if action == "limits":
                     usage.configure(body)
+                elif action == "credit":
+                    if not usage.api or not usage.api.reset(body):
+                        raise HTTPException(409, "API credential or balance changed")
                 elif action == "reserve":
                     if not reserve_available or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
                         raise HTTPException(400)
-                    usage.save(Settings(accounts=usage.settings.accounts, reserve_on_limit=body["enabled"]))
+                    usage.save(usage.settings.model_copy(update={"reserve_on_limit": body["enabled"]}))
                 elif action == "start":
                     if not isinstance(body.get("name"), str):
                         raise HTTPException(400)
@@ -567,6 +570,7 @@ def mount(
         return JSONResponse(
             {
                 "subscriptions": statuses,
+                "api_credits": usage.api.status() if usage.api else [],
                 "job": job.public() if job else None,
                 "reserve_available": reserve_available,
                 "reserve_on_limit": usage.settings.reserve_on_limit,
