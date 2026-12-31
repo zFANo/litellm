@@ -4064,14 +4064,20 @@ class BaseLLMHTTPHandler:
 
         try:
             if is_stream_request:
-                response = await async_httpx_client.post(
-                    url=api_base,
-                    headers=headers,
-                    timeout=timeout or float(response_api_optional_request_params.get("timeout", 0)),
-                    stream=stream,
-                    logging_obj=logging_obj,
-                    **body_kwargs,
-                )
+                response = None
+                if custom_llm_provider == "chatgpt" and caller_requested_stream and not fake_stream:
+                    from litellm.llms.chatgpt.responses import continuation
+
+                    response = await continuation.post(api_base, headers, data, timeout)
+                if response is None:
+                    response = await async_httpx_client.post(
+                        url=api_base,
+                        headers=headers,
+                        timeout=timeout or float(response_api_optional_request_params.get("timeout", 0)),
+                        stream=stream,
+                        logging_obj=logging_obj,
+                        **body_kwargs,
+                    )
 
                 if caller_requested_stream:
                     if fake_stream is True:

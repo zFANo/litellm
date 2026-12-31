@@ -28,6 +28,7 @@ MODULES: Final = ("litellm", "litellm_proxy_extras", "litellm_enterprise")
 CODE: Final = (
     "litellm/proxy/utils.py",
     "litellm/proxy/common_utils/api_credit.py",
+    "litellm/proxy/common_utils/desktop_sessions.py",
     "litellm/proxy/common_utils/codex_model_catalog.py",
     "litellm/proxy/common_utils/local_catalog.py",
     "litellm/proxy/common_utils/local_subscriptions.py",
@@ -39,6 +40,8 @@ CODE: Final = (
     "litellm/llms/anthropic/messages/safeguards.py",
     "litellm/llms/chatgpt/authenticator.py",
     "litellm/llms/chatgpt/managed_auth.py",
+    "litellm/llms/chatgpt/responses/continuation.py",
+    "litellm/llms/custom_httpx/llm_http_handler.py",
 )
 
 

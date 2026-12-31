@@ -151,7 +151,7 @@ async def respond(ws, session, body, history, request):
         items = history["items"] + items
     if body.pop("generate", True) is False:
         rid = "resp_" + uuid4().hex
-        history.update(id=rid, items=items, model=model)
+        history.update(id=rid, items=items, model=model, session=None)
         for state in ("created", "completed"):
             await ws.send_json(
                 {
@@ -169,9 +169,12 @@ async def respond(ws, session, body, history, request):
     body.update(input=items, stream=True)
     body.pop("stream_options", None)
     LOG.info("ws %s %s start previous=%s", kind, model, bool(previous))
+    session_id = history.get("session") if previous else None
+    session_id = session_id or uuid4().hex
+    turn_headers = {**headers(request), "x-desktop-session": session_id}
     output = []
     async with session.post(
-        request.app[CONFIG].gateway + "/v1/responses", json=body, headers=headers(request), allow_redirects=False
+        request.app[CONFIG].gateway + "/v1/responses", json=body, headers=turn_headers, allow_redirects=False
     ) as res:
         if res.status != 200:
             return await fail(ws, res.status, "gateway_error", f"LiteLLM returned HTTP {res.status}")
@@ -181,7 +184,9 @@ async def respond(ws, session, body, history, request):
                 output.append(event["item"])
             if event_type == "response.completed":
                 response = event["response"]
-                history.update(id=response["id"], model=model, items=items + (response.get("output") or output))
+                history.update(
+                    id=response["id"], model=model, session=session_id, items=items + (response.get("output") or output)
+                )
             await ws.send_json(event)
             if event_type in ("response.completed", "response.failed", "response.incomplete", "error"):
                 LOG.info("ws %s %s %s", kind, model, event_type)

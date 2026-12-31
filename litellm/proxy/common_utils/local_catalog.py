@@ -627,6 +627,9 @@ def register_catalog(
             except Exception:
                 raise HTTPException(503, "Cannot synchronize local catalog") from None
 
+    from litellm.proxy.common_utils.desktop_sessions import DesktopSessions
+
+    app.add_middleware(DesktopSessions, private=private)
     policy: Final = guard or SubscriptionFallback((), None)
     local_subscriptions.mount(app, onboarding, run_sync, guard is not None)
     policy.usage = onboarding.usage
