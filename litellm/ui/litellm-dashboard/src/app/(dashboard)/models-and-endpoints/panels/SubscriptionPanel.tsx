@@ -98,7 +98,7 @@ export default function SubscriptionPanel() {
   const waiting = job?.state === "waiting" || job?.state === "starting";
   const publishing = job?.state === "publishing";
   useEffect(() => {
-    const timer = window.setInterval(() => void request(), waiting || publishing ? 2000 : 60000);
+    const timer = window.setInterval(() => void request(), waiting || publishing ? 2000 : 300000);
     return () => window.clearInterval(timer);
   }, [request, waiting, publishing]);
 

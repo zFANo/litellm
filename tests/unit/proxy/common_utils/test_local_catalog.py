@@ -105,8 +105,14 @@ def test_manual_credential_never_joins_default_deployments() -> None:
         )
     )
     routes: Final = deployments(lines, {"example": "Example"})
-    assert len(routes) == 4
+    assert len(routes) == 6
+    assert {key for key, route in routes.items() if route.blocked} == {
+        f"local-codex-auto-native-example-reserve-api-{plan}" for plan in (200, 100)
+    }
     for identifier, route in routes.items():
+        if route.blocked:
+            assert route.params["api_base"] == "local-reserve://disabled"
+            continue
         assert route.params["order"] == (1 if identifier.endswith("-200") else 2)
         if route.alias == "example":
             assert route.params["model"] == "chatgpt/example"

@@ -20,7 +20,9 @@ from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with, encrypt_value_helper
-from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE, PREFIX, SubscriptionFallback, mount
+from litellm.proxy.common_utils.provider_cache import Observation, query
+from litellm.proxy.common_utils.subscription_fallback import SubscriptionFallback, mount
+from litellm.proxy.common_utils.subscription_routes import DISABLED_BASE, PLANS, PREFIX, auth_file, reserve_id
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 from litellm.types.router import LiteLLM_Params
 
@@ -53,7 +55,7 @@ def sources(path: Path, private: Path) -> tuple[Line, ...]:
     if len(params) != len(rows) or len(rows) != 4:
         raise Conflict("Expected four distinct sources")
     lines: Final[list[Line]] = []
-    for order, plan in enumerate((200, 100), 1):
+    for order, plan in enumerate(PLANS, 1):
         for kind, prefix, binding in (
             ("pro", "chatgpt/", "chatgpt_auth_file"),
             ("api", "openai/responses/", "litellm_credential_name"),
@@ -63,7 +65,7 @@ def sources(path: Path, private: Path) -> tuple[Line, ...]:
             value: Final = row.get(binding)
             if row.get("model") != prefix + ANCHOR or not isinstance(value, str) or not value.strip():
                 raise Conflict("Invalid source binding")
-            if kind == "pro" and value != str(private.absolute() / f"chatgpt-pro-{plan}" / "auth.json"):
+            if kind == "pro" and value != str(private.absolute() / auth_file(plan)):
                 raise Conflict("Unexpected subscription file")
             lines.append(Line(suffix, binding, value, prefix, order))
     return tuple(lines)
@@ -127,7 +129,19 @@ async def api_catalog(client: httpx.AsyncClient, key: str) -> set[str]:
         cursors.append(cursor)
 
 
-async def discover(lines: tuple[Line, ...], keys: dict[str, str]) -> dict[str, str]:
+async def subscription_models(private: Path, client: httpx.AsyncClient, auth: ManagedAuthenticator) -> dict[str, str]:
+    sample = await query(
+        private, "subscription-models", auth.account, Observation[dict[str, str]], lambda: subscription(client, auth)
+    )
+    return sample.current()
+
+
+async def api_models(private: Path, client: httpx.AsyncClient, key: str) -> set[str]:
+    sample = await query(private, "api-models", key, Observation[set[str]], lambda: api_catalog(client, key))
+    return sample.current()
+
+
+async def discover(lines: tuple[Line, ...], keys: dict[str, str], private: Path) -> dict[str, str]:
     accounts: Final = [get_cached_authenticator(line.value) for line in lines if line.binding == "chatgpt_auth_file"]
     first, second = accounts
     if (
@@ -138,9 +152,9 @@ async def discover(lines: tuple[Line, ...], keys: dict[str, str]) -> dict[str, s
         raise Conflict("Distinct managed subscriptions required")
     async with httpx.AsyncClient(timeout=12, trust_env=False, follow_redirects=False) as client:
         primary, other, *apis = await asyncio.gather(
-            subscription(client, first),
-            subscription(client, second),
-            *(api_catalog(client, key) for key in keys.values()),
+            subscription_models(private, client, first),
+            subscription_models(private, client, second),
+            *(api_models(private, client, key) for key in keys.values()),
             return_exceptions=True,
         )
     if (
@@ -162,6 +176,7 @@ class Deployment:
     alias: str
     label: str
     params: dict[str, str | int]
+    blocked: bool = False
 
 
 def deployments(lines: tuple[Line, ...], models: dict[str, str], *, reserves: bool = False) -> dict[str, Deployment]:
@@ -174,7 +189,7 @@ def deployments(lines: tuple[Line, ...], models: dict[str, str], *, reserves: bo
                 title + " (API)" if manual else title,
                 {"model": line.prefix + slug, line.binding: line.value, "order": line.order},
             )
-            if manual and reserves:
+            if manual:
                 result[f"{PREFIX}{slug}-reserve-{line.suffix}"] = Deployment(
                     slug,
                     title,
@@ -184,6 +199,7 @@ def deployments(lines: tuple[Line, ...], models: dict[str, str], *, reserves: bo
                         "order": line.order + 2,
                         "api_base": DISABLED_BASE,
                     },
+                    blocked=not reserves,
                 )
     return result
 
@@ -243,12 +259,6 @@ def inventory(
     )
     for identifier, name, params, info, blocked in rows:
         if (
-            blocked
-            and identifier not in routes
-            and identifier in (f"{PREFIX}{name}-reserve-api-200", f"{PREFIX}{name}-reserve-api-100")
-        ):
-            continue
-        if (
             identifier.startswith(PREFIX)
             or identifier == "local-codex-" + name
             or (identifier.startswith("local-codex-auto-") and name.endswith(("-sub-auto", "-api-auto")))
@@ -257,7 +267,13 @@ def inventory(
         route: Final = routes.get(identifier)
         if route is None and name not in aliases:
             continue
-        if not route or route.alias != name or blocked or not info or info.get("mode") != "responses":
+        if (
+            not route
+            or route.alias != name
+            or bool(blocked) != route.blocked
+            or not info
+            or info.get("mode") != "responses"
+        ):
             raise Conflict("Deployment conflict or blocked route")
         decoded: Final = {
             k: decrypt_if_encrypted_with(v, os.environ["LITELLM_SALT_KEY"]) if isinstance(v, str) else v
@@ -359,9 +375,9 @@ def apply_plan(
             info: Final = {"id": identifier, "mode": "responses", "display_name": route.label}
             db.execute(
                 """INSERT INTO "LiteLLM_ProxyModelTable"
-                (model_id,model_name,litellm_params,model_info,created_by,updated_by)
-                VALUES (%s,%s,%s,%s,'local-catalog','local-catalog')""",
-                (identifier, route.alias, Jsonb(params), Jsonb(info)),
+                (model_id,model_name,litellm_params,model_info,blocked,created_by,updated_by)
+                VALUES (%s,%s,%s,%s,%s,'local-catalog','local-catalog')""",
+                (identifier, route.alias, Jsonb(params), Jsonb(info), route.blocked),
             )
         for identifier in changes.previous_labels:
             set_label(db, identifier, routes[identifier].label)
@@ -431,7 +447,7 @@ async def synchronize(
     messages: Final = read_private(private / "messages-key").strip()
     tokens: Final = (hash_token(desktop), hash_token(messages))
     before, keys = await asyncio.to_thread(snapshot, dsn, lines, tokens)
-    models: Final = await discover(lines, keys)
+    models: Final = await discover(lines, keys, private)
     routes: Final = deployments(lines, models, reserves=guard is not None)
     changes: Final = await asyncio.to_thread(apply_plan, dsn, lines, keys, tokens, before, routes, default, apply)
     if apply:
@@ -472,23 +488,34 @@ def validate_local_catalog(
     default: str,
     *,
     legacy: bool = False,
+    allow_blocked_reserves: bool = False,
     bound_private: Path | None = None,
 ) -> dict[str, Deployment]:
     from litellm.proxy.common_utils.local_subscriptions import registered_deployments
 
-    active: Final = dict(
-        db.execute("""SELECT model_id,model_name FROM "LiteLLM_ProxyModelTable" WHERE blocked IS NOT TRUE FOR SHARE""")
-    )
-    models: Final = {name: name for identifier, name in active.items() if identifier == f"{PREFIX}{name}-pro-200"}
+    rows: Final = db.execute(
+        """SELECT model_id,model_name,blocked FROM "LiteLLM_ProxyModelTable" FOR SHARE"""
+    ).fetchall()
+    active: Final = {key: name for key, name, blocked in rows if not blocked}
+    models: Final = {
+        name: name for identifier, name in active.items() if identifier == f"{PREFIX}{name}-pro-{PLANS[0]}"
+    }
+    blocked_ids: Final = {
+        key for key, name, blocked in rows if blocked and any(key == reserve_id(name, plan) for plan in PLANS)
+    }
+    if blocked_ids and not allow_blocked_reserves:
+        raise Conflict("Unexpected blocked reserve")
     if not MESSAGES.issubset(models) or any(not SLUG.fullmatch(slug) or slug.endswith("-api") for slug in models):
         raise Conflict("Unexpected local catalog")
-    routes: Final = deployments(lines, models, reserves=True)
+    routes: Final = deployments(lines, models, reserves=not blocked_ids)
+    if blocked_ids != {key for key, route in routes.items() if route.blocked}:
+        raise Conflict("Partial reserve block")
     independent: Final = registered_deployments(private, bound_private or private.absolute(), active)
     aliases: Final = {route.alias for route in independent.values()}
     if len(aliases) != len(independent) or aliases.intersection(route.alias for route in routes.values()):
         raise Conflict("Subscription alias collision")
     routes.update(independent)
-    if active != {identifier: route.alias for identifier, route in routes.items()}:
+    if active != {identifier: route.alias for identifier, route in routes.items() if not route.blocked}:
         raise Conflict("Incomplete local deployment set")
     if legacy:
         for identifier, route in routes.items():
@@ -501,7 +528,10 @@ def validate_local_catalog(
         hash_token(read_private(private / "messages-key").strip()),
     )
     desktop: Final = grants(db, tokens).desktop
-    if default not in desktop or sorted(desktop) != sorted({route.alias for route in routes.values()}):
+    # Retired models retain deployment rows for history, but lose both grants.
+    visible: Final = set(models).intersection(desktop)
+    expected: Final = aliases | visible | {f"{name}-api" for name in visible}
+    if default not in desktop or not MESSAGES.issubset(visible) or sorted(desktop) != sorted(expected):
         raise Conflict("Unexpected desktop grants")
     return routes
 

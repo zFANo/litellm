@@ -74,3 +74,39 @@ def test_failed_observation_cannot_unlock_paid_route(tmp_path: Path) -> None:
     usage.failed.add("chatgpt-pro-100")
     assert not guard.ready("one")
     assert usage.state("chatgpt-pro-100") == "paused"
+
+
+def test_private_cache_throttles_failed_refresh_and_separates_accounts(tmp_path: Path) -> None:
+    import json
+
+    from litellm.proxy.common_utils.provider_cache import INTERVAL, Observation, query
+
+    assert INTERVAL == 1800
+    calls = []
+
+    async def fetch() -> dict[str, float]:
+        calls.append(True)
+        if len(calls) == 3:
+            raise TimeoutError
+        return {"604800": float(len(calls))}
+
+    async def scenario() -> None:
+        schema = Observation[dict[str, float]]
+        first = await query(tmp_path, "usage", "first", schema, fetch)
+        assert (await query(tmp_path, "usage", "first", schema, fetch)) == first
+        assert first.current() == {"604800": 1.0}
+        (path,) = tmp_path.glob("usage-*.json")
+        assert path.stat().st_mode & 0o077 == 0
+        assert (await query(tmp_path, "usage", "second", schema, fetch)).current() == {"604800": 2.0}
+        expired = json.loads(path.read_text())
+        expired["attempted"] -= INTERVAL
+        path.write_text(json.dumps(expired))
+        with pytest.raises(TimeoutError):
+            await query(tmp_path, "usage", "first", schema, fetch)
+        cached = await query(tmp_path, "usage", "first", schema, fetch)
+        assert cached.value == first.value
+        with pytest.raises(ValueError):
+            cached.current()
+        assert len(calls) == 3
+
+    asyncio.run(scenario())

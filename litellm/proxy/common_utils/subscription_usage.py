@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
@@ -13,9 +12,10 @@ from pydantic import BaseModel, Field, JsonValue
 from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _replace, read_private
+from litellm.proxy.common_utils.provider_cache import Observation, query
 
+Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
 USAGE_URL: Final = "https://chatgpt.com/backend-api/wham/usage"
-INTERVAL: Final = 600
 SETTINGS: Final = "subscription-limits.json"
 Limit = Annotated[int, Field(ge=1, le=100)]
 Duration = Annotated[str, Field(pattern=r"^[1-9][0-9]{0,9}$")]
@@ -34,7 +34,7 @@ class Update(BaseModel, frozen=True, strict=True, extra="forbid"):
 
 class Window(BaseModel, frozen=True, strict=True):
     limit_window_seconds: int = Field(gt=0, le=9999999999)
-    used_percent: float = Field(ge=0, le=100, allow_inf_nan=False)
+    used_percent: Percent
 
 
 class RateLimit(BaseModel, frozen=True, strict=True):
@@ -120,16 +120,22 @@ class SubscriptionUsage:
             auth: Final = get_cached_authenticator(str(self.paths[identifier]))
             if not isinstance(auth, ManagedAuthenticator):
                 raise ValueError("Unregistered subscription")
-            token: Final = await asyncio.to_thread(auth.get_access_token)
-            headers: Final = get_chatgpt_default_headers(token, auth.account)
-            headers["accept"] = "application/json"
-            response: Final = await client.get(USAGE_URL, headers=headers)
-            sample: Final = Usage.model_validate_json(response.raise_for_status().content).percentages()
+
+            async def fetch() -> dict[str, float]:
+                token: Final = await asyncio.to_thread(auth.get_access_token)
+                headers: Final = get_chatgpt_default_headers(token, auth.account)
+                headers["accept"] = "application/json"
+                response: Final = await client.get(USAGE_URL, headers=headers)
+                return Usage.model_validate_json(response.raise_for_status().content).percentages()
+
+            sample = await query(self.path.parent, "usage", auth.account, Observation[dict[Duration, Percent]], fetch)
+            if sample.value and sample.updated is not None:
+                self.samples[identifier] = sample.value
+                self.updated[identifier] = sample.updated
+            sample.current()
         except Exception:
             self.failed.add(identifier)
             return
-        self.samples[identifier] = sample
-        self.updated[identifier] = time.time()
         self.failed.discard(identifier)
 
     async def refresh(self) -> None:
@@ -141,6 +147,5 @@ class SubscriptionUsage:
 
     async def run(self) -> None:
         while True:
-            started: Final = time.monotonic()
             await self.refresh()
-            await asyncio.sleep(max(0, INTERVAL - (time.monotonic() - started)))
+            await asyncio.sleep(300)

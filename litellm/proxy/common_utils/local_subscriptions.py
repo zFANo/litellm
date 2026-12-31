@@ -23,9 +23,9 @@ from pydantic import BaseModel, Field
 from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
 from litellm.proxy.common_utils import local_catalog as catalog
+from litellm.proxy.common_utils.subscription_routes import JOB_ID, PLANS, auth_file, subscription_account
 from litellm.proxy.common_utils.subscription_usage import Settings, SubscriptionUsage
 
-JOB_ID = re.compile(r"[0-9a-f]{24}\Z")
 AUTHORIZATION_SECONDS = 15 * 60
 DEVICE_RETRY_SECONDS = oauth.DEVICE_CODE_COOLDOWN_SECONDS
 MODEL_PREFERENCE = ("gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna")
@@ -96,7 +96,7 @@ def registered_deployments(private: Path, bound_private: Path, active: dict[str,
     routes: Final[dict[str, catalog.Deployment]] = {}
     if not saved:
         return routes
-    accounts: Final = {ManagedAuthenticator(private / f"chatgpt-pro-{plan}/auth.json").account for plan in (200, 100)}
+    accounts: Final = {ManagedAuthenticator(private / auth_file(plan)).account for plan in PLANS}
     for job_id, record in saved.items():
         identifier: Final = f"local-subscription-{job_id}"
         relative: Final = Path("subscriptions") / job_id / "auth.json"
@@ -147,12 +147,11 @@ def routes(dsn: str, private: Path) -> list[Route]:
             GROUP BY m.model_id ORDER BY m.model_name
         """).fetchall()
     result = []
-    for plan in (200, 100):
-        matches = [r for r in rows if r[0].endswith(f"-pro-{plan}")]
+    for plan in PLANS:
+        path = private / auth_file(plan)
+        matches = [r for r in rows if subscription_account(r[0]) == path.parent.name]
         used = max((float(r[4]) for r in matches if r[4]), default=None)
-        result.append(
-            Route(private / f"chatgpt-pro-{plan}" / "auth.json", f"ChatGPT Pro {plan}", [r[1] for r in matches], used)
-        )
+        result.append(Route(path, f"ChatGPT Pro {plan}", [r[1] for r in matches], used))
     for _, alias, identifier, label, stamp in rows:
         if identifier and JOB_ID.fullmatch(identifier):
             result.append(
@@ -204,36 +203,41 @@ class Onboarding:
         self.route_lock = lock
         self.job: Authorization | None = None
         self.last_login: dict[str, float] = {}
-        self.checked: dict[Path, tuple[int, str]] = {}
+        self.rows = routes(dsn, private)
+        self.checked_at = time.monotonic()
+        self.status_lock = asyncio.Lock()
         self.usage = SubscriptionUsage(private)
-        for route in routes(dsn, private):
+        for route in self.rows:
             self.usage.register(route.path)
             if route.path.parent.parent == self.directory:
                 oauth.register_file_authenticator(ManagedAuthenticator(route.path))
 
-    async def status(self, route: Route, refresh: bool):
+    async def statuses(self):
+        async with self.status_lock:
+            if time.monotonic() - self.checked_at >= 300:
+                self.rows = await asyncio.to_thread(routes, self.dsn, self.private)
+                self.checked_at = time.monotonic()
+            return [self.status(row) for row in self.rows]
+
+    def status(self, route: Route):
         expires = None
         try:
             auth = ManagedAuthenticator(route.path)
-            modified = route.path.stat().st_mtime_ns
             record = auth._read_auth_file()
             expires = _expiry(record)
-            old, detail = self.checked.get(route.path, (0, ""))
+            identifier = route.path.parent.name
             if expires <= time.time() + 60:
                 detail = (
                     "下次使用时刷新"
                     if record.get("refresh_token") and auth._last_check().state != "reauthorize"
                     else "需要重新授权"
                 )
-            elif refresh or old != modified:
-                async with httpx.AsyncClient(trust_env=False, timeout=8) as client:
-                    models = await catalog.subscription(client, auth)
-                detail = "授权有效" if models else "未发现可用模型"
+            elif identifier in self.usage.failed or identifier not in self.usage.updated:
+                detail = "暂时无法验证"
+            else:
+                detail = "授权有效"
                 if not record.get("refresh_token"):
                     detail += "，到期后需重新授权"
-                self.checked[route.path] = (modified, detail)
-        except httpx.HTTPStatusError as exc:
-            detail = "需要重新授权" if exc.response.status_code == 401 else "暂时无法验证"
         except Exception:
             detail = "暂时无法验证"
         return dict(
@@ -415,7 +419,7 @@ class Onboarding:
                             raise InvalidSubscription("该账号已接入，请选择其他账号。")
                     async with httpx.AsyncClient(trust_env=False, timeout=12) as client:
                         try:
-                            models = await catalog.subscription(client, auth)
+                            models = await catalog.subscription_models(self.private, client, auth)
                         except httpx.HTTPStatusError as exc:
                             if exc.response.status_code == 401:
                                 raise InvalidSubscription("授权被拒绝，请重新登录。") from None
@@ -445,6 +449,7 @@ class Onboarding:
                     if alias not in {row["slug"] for row in response.raise_for_status().json()["models"]}:
                         raise OnboardingError("等待桌面目录更新。")
                 _replace(source, {**saved, "complete": True, "alias": alias})
+                self.checked_at = float("-inf")
                 job.state, job.alias, job.detail = "complete", alias, "已添加独立路由。"
             except InvalidSubscription as exc:
                 self.registration(job).unlink(missing_ok=True)
@@ -519,6 +524,7 @@ def mount(
         try:
             if action == "sync":
                 await sync(True)
+                onboarding.checked_at = float("-inf")
             elif action == "refresh":
                 await usage.refresh()
             elif action in ("start", "cancel", "retry", "limits", "reserve"):
@@ -552,8 +558,7 @@ def mount(
             raise HTTPException(400, "Invalid subscription settings") from None
         except OnboardingError as exc:
             raise HTTPException(409, str(exc)) from None
-        rows = await asyncio.to_thread(routes, dsn, private)
-        statuses = await asyncio.gather(*(onboarding.status(row, action == "refresh") for row in rows))
+        statuses = await onboarding.statuses()
         job = onboarding.current(user)
         return JSONResponse(
             {

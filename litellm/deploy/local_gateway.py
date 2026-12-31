@@ -142,10 +142,9 @@ def notify(plan: int, reason: str) -> bool:
 def subscriptions(private: Path, refresh: bool) -> None:
     from litellm.llms.chatgpt.authenticator import register_file_authenticator
     from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator
+    from litellm.proxy.common_utils.subscription_routes import PLANS, auth_file
 
-    accounts: Final = tuple(
-        (plan, ManagedAuthenticator(private / f"chatgpt-pro-{plan}" / "auth.json")) for plan in (100, 200)
-    )
+    accounts: Final = tuple((plan, ManagedAuthenticator(private / auth_file(plan))) for plan in reversed(PLANS))
     if len({auth.account for _, auth in accounts}) != len(accounts):
         raise ValueError("Duplicate subscription account")
     for _, auth in accounts:

@@ -3,7 +3,7 @@
     "title": "Subscription access",
     "refresh": "Refresh status",
     "sync": "Sync models",
-    "info": "Usage updates every 10 minutes. Reaching any limit pauses that account.",
+    "info": "Usage updates every 30 minutes. Reaching any limit pauses that account.",
     "paid": "Allow paid fallback when a usage cap is reached and both subscriptions are limited",
     "limited": "Paused at limit",
     "paused": "Paused pending usage check",

@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
-from litellm.proxy.common_utils.subscription_fallback import PREFIX
+from litellm.proxy.common_utils.subscription_routes import PLANS, PREFIX, reserve_id, subscription_account
 
 DDL: Final = """
 CREATE SCHEMA IF NOT EXISTS gateway_cost;
@@ -105,18 +104,23 @@ def prices() -> tuple[Mapping[str, object], str]:
 
 
 def route(row: Spend, model: str) -> str | None:
-    subscription: Final = re.fullmatch(r"local-subscription-([0-9a-f]{24})", row.model_id or "")
-    if row.provider == "chatgpt" and subscription and row.model_group == f"{model}-sub-{subscription[1][:12]}":
-        return "Subscription"
-    for account in (200, 100):
-        if row.provider == "chatgpt":
-            if row.model_id == f"{PREFIX}{model}-pro-{account}" and row.model_group == model:
-                return f"Pro {account}"
-        elif row.provider == "openai":
-            if row.model_id == f"{PREFIX}{model}-api-{account}" and row.model_group == f"{model}-api":
-                return f"API {account}"
-            if row.model_id == f"{PREFIX}{model}-reserve-api-{account}" and row.model_group == model:
-                return f"Reserve API {account}"
+    if row.provider == "chatgpt":
+        account: Final = subscription_account(row.model_id or "")
+        if (
+            account
+            and row.model_id == f"local-subscription-{account}"
+            and row.model_group == f"{model}-sub-{account[:12]}"
+        ):
+            return "Subscription"
+        for plan in PLANS:
+            if row.model_group == model and row.model_id == f"{PREFIX}{model}-pro-{plan}":
+                return f"Pro {plan}"
+    elif row.provider == "openai":
+        for plan in PLANS:
+            if row.model_id == f"{PREFIX}{model}-api-{plan}" and row.model_group == f"{model}-api":
+                return f"API {plan}"
+            if row.model_id == reserve_id(model, plan) and row.model_group == model:
+                return f"Reserve API {plan}"
     return None
 
 
@@ -251,12 +255,12 @@ async def run_ledger(dsn: str) -> None:
     scans = 0  # rebind-ok: count only completed scans towards the next full pass
     while True:
         try:
-            await sync(dsn, full=scans % 120 == 0)
+            await sync(dsn, full=scans % 12 == 0)
         except Exception as exc:
             logging.getLogger(__name__).error("Local ledger scan failed (%s)", type(exc).__name__)
         else:
             scans += 1
-        await asyncio.sleep(30)
+        await asyncio.sleep(300)
 
 
 def mount(app: FastAPI, dsn: str) -> None:

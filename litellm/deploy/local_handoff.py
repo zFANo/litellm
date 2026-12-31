@@ -24,12 +24,12 @@ from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.local_catalog import sources, validate_local_catalog
 from litellm.proxy.common_utils.local_subscriptions import registrations
-from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE, PREFIX
+from litellm.proxy.common_utils.subscription_routes import DISABLED_BASE, PLANS, auth_file
 from litellm.proxy.common_utils.subscription_usage import SETTINGS, Settings
 
 HOST: Final = "127.0.0.1"
 SERVICE: Final = "pro-subscriptions-postgres"
-AUTH: Final = ("chatgpt-pro-200/auth.json", "chatgpt-pro-100/auth.json")
+AUTH: Final = tuple(str(auth_file(plan)) for plan in PLANS)
 PASSWORDS: Final = ("postgres-admin-password", "postgres-app-password", "admin-ui-password")
 CONFIGS: Final = (
     "Library/LaunchAgents/com.zfano.litellm.plist",
@@ -278,59 +278,41 @@ def rebind(
     before: Final = sources(source, archive.private)
     target: Final = sources(source.with_suffix(".next"), private)
     db.execute('LOCK TABLE "LiteLLM_ProxyModelTable" IN ACCESS EXCLUSIVE MODE')
-    # Only the isolated rollback target may expose the full set to the strict catalog validator.
-    unblocked: set[str] = set()
-    if archive.candidate:
-        unblocked = {
-            row[0]
-            for row in db.execute(
-                """UPDATE "LiteLLM_ProxyModelTable" SET blocked=false
-                   WHERE blocked AND model_id IN (%s || model_name || '-reserve-api-200',
-                                                 %s || model_name || '-reserve-api-100')
-                   RETURNING model_id""",
-                (PREFIX, PREFIX),
-            )
-        }
     routes: Final = validate_local_catalog(
-        db, before, private, default, legacy=not archive.candidate, bound_private=archive.private
+        db,
+        before,
+        private,
+        default,
+        legacy=not archive.candidate,
+        bound_private=archive.private,
+        allow_blocked_reserves=archive.candidate,
     )
-    reserves: Final = {
-        identifier
-        for identifier, route in routes.items()
-        if "litellm_credential_name" in route.params and not route.alias.endswith("-api")
-    }
-    require(not unblocked or unblocked == reserves, "Partial reserve block")
+    blocked = 0
     for identifier, route in routes.items():
         if "chatgpt_auth_file" in route.params:
             field = "chatgpt_auth_file"
             value = str(private / Path(str(route.params[field])).relative_to(archive.private))
-        elif identifier in reserves:
+        elif "litellm_credential_name" in route.params and not route.alias.endswith("-api"):
             field = "api_base"
             value = DISABLED_BASE
         else:
             continue
         if archive.candidate and field == "api_base":
             db.execute(
-                """UPDATE "LiteLLM_ProxyModelTable" SET litellm_params=litellm_params - 'api_base'
+                """UPDATE "LiteLLM_ProxyModelTable" SET blocked=false, litellm_params=litellm_params - 'api_base'
                         WHERE model_id=%s""",
                 (identifier,),
             )
         else:
+            if field == "api_base" and block_reserves:
+                blocked += 1
             db.execute(
-                """UPDATE "LiteLLM_ProxyModelTable" SET litellm_params=litellm_params || %s
-                        WHERE model_id=%s""",
-                (Jsonb({field: encrypt_value_helper(value)}), identifier),
+                """UPDATE "LiteLLM_ProxyModelTable" SET litellm_params=litellm_params || %s,
+                        blocked=CASE WHEN %s THEN true ELSE blocked END WHERE model_id=%s""",
+                (Jsonb({field: encrypt_value_helper(value)}), field == "api_base" and block_reserves, identifier),
             )
-    validate_local_catalog(db, target, private, default, legacy=archive.candidate)
-    if archive.candidate or not block_reserves:
-        return 0
-    blocked: Final = db.execute(
-        """UPDATE "LiteLLM_ProxyModelTable" SET blocked=true
-           WHERE model_id=ANY(%s) AND blocked IS NOT TRUE""",
-        (sorted(reserves),),
-    )
-    require(blocked.rowcount == len(reserves), "Incomplete reserve block")
-    return blocked.rowcount
+    validate_local_catalog(db, target, private, default, legacy=archive.candidate, allow_blocked_reserves=bool(blocked))
+    return blocked
 
 
 def materialize(archive: Archive, root: Path) -> Path:

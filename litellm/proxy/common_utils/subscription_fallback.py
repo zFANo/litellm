@@ -13,6 +13,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import priced_router_model_id
+from litellm.proxy.common_utils.subscription_routes import DISABLED_BASE, PLANS, PREFIX, auth_file, subscription_account
 from litellm.proxy.common_utils.subscription_usage import SubscriptionUsage
 from litellm.types.utils import CallTypes
 
@@ -21,9 +22,6 @@ if TYPE_CHECKING:
 
     from litellm.proxy.common_utils.local_catalog import Deployment, Line
 
-PREFIX: Final = "local-codex-auto-native-"
-# An installed row alone can never select an HTTP destination.
-DISABLED_BASE: Final = "local-reserve://disabled"
 WINDOW_SECONDS: Final = 60
 
 
@@ -59,8 +57,8 @@ class SubscriptionFallback(CustomLogger):
 
     def ready(self, slug: str) -> bool:
         now: Final = self.clock()
-        for plan in (200, 100):
-            state = self.usage.state(f"chatgpt-pro-{plan}") if self.usage else "ok"
+        for plan in PLANS:
+            state = self.usage.state(auth_file(plan).parent.name) if self.usage else "ok"
             if state == "limited":
                 if not self.usage or not self.usage.settings.reserve_on_limit:
                     return False
@@ -71,14 +69,9 @@ class SubscriptionFallback(CustomLogger):
     def paused(self, identifier: str, params: Mapping[str, object]) -> bool:
         if not self.usage:
             return False
-        if identifier.startswith("local-subscription-"):
-            account: Final = identifier.removeprefix("local-subscription-")
-            if self.usage.state(account) != "ok":
-                return True
-        if identifier.startswith(PREFIX):
-            for plan in (200, 100):
-                if identifier.endswith(f"-pro-{plan}") and self.usage.state(f"chatgpt-pro-{plan}") != "ok":
-                    return True
+        account: Final = subscription_account(identifier)
+        if account and self.usage.state(account) != "ok":
+            return True
         path: Final = params.get("chatgpt_auth_file")
         return bool(
             path and any(str(file) == path and self.usage.state(key) != "ok" for key, file in self.usage.paths.items())
@@ -154,8 +147,8 @@ class SubscriptionFallback(CustomLogger):
             # A rejected attempt can itself trigger the next order. Invalidate the
             # pair before returning control to the router on an identity mismatch.
             if isinstance(group, str) and group in self.aliases:
-                self.limited_until.pop(f"{PREFIX}{group}-pro-200", None)
-                self.limited_until.pop(f"{PREFIX}{group}-pro-100", None)
+                for plan in PLANS:
+                    self.limited_until.pop(f"{PREFIX}{group}-pro-{plan}", None)
             raise PermissionError("Subscription fallback denied")
         route: Final = self.routes.get(identifier)
         if route is None:
