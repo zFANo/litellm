@@ -1,10 +1,18 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { createApiClient, ApiError } from "@/lib/http/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 
 interface Subscription {
+  id: string;
+  usage: { seconds: number; used: number | null; limit: number }[];
+  usage_updated: number | null;
+  usage_failed: boolean;
+  usage_state: "ok" | "limited" | "paused";
   name: string;
   models: string[];
   detail: string;
@@ -13,6 +21,8 @@ interface Subscription {
 }
 
 interface Status {
+  reserve_available: boolean;
+  reserve_on_limit: boolean;
   subscriptions: Subscription[];
   job: { id: string; state: string; detail: string; code?: string; alias?: string; name: string } | null;
 }
@@ -21,52 +31,64 @@ function timestamp(seconds: number | null) {
   return seconds ? new Date(seconds * 1000).toLocaleString() : "—";
 }
 
+const client = createApiClient({ getBaseUrl: () => "", fetchImpl: globalThis.fetch });
+
 export default function SubscriptionPanel() {
+  const { t } = useTranslation("translation", { keyPrefix: "subscriptionLimits" });
+
+  function duration(seconds: number) {
+    if (seconds === 604800) return t("week");
+    if (seconds % 3600 === 0) return t("hours", { value: seconds / 3600 });
+    if (seconds % 60 === 0) return t("minutes", { value: seconds / 60 });
+    return t("seconds", { value: seconds });
+  }
   const [status, setStatus] = useState<Status>();
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const active = useRef<AbortController | null>(null);
 
-  const request = useCallback(async (action = "", body?: object) => {
-    if (window.location.hostname !== "127.0.0.1" || active.current) return;
-    const controller = new AbortController();
-    active.current = controller;
-    if (action) setBusy(true);
-    try {
-      const response = await fetch("/local/subscriptions" + action, {
-        method: action ? "POST" : "GET",
-        headers: { "X-Gateway-View": "dashboard", "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        cache: "no-store",
-        redirect: "error",
-        signal: controller.signal,
-      });
-      if ([401, 403, 404].includes(response.status)) {
-        setStatus(undefined);
-        return;
+  const request = useCallback(
+    async (action = "", body?: object) => {
+      if (window.location.hostname !== "127.0.0.1" || active.current) return;
+      const controller = new AbortController();
+      active.current = controller;
+      setBusy(true);
+      try {
+        const options = {
+          headers: { "X-Gateway-View": "dashboard", "Cache-Control": "no-store" },
+          body,
+          redirect: "error" as const,
+          signal: controller.signal,
+        };
+        const result = await client.request<Status>(action ? "POST" : "GET", "/local/subscriptions" + action, options);
+        if (controller.signal.aborted) return;
+        setStatus(result);
+        if (action === "/start") setName("");
+        if (action === "/sync") setMessage(t("synced"));
+        else if (action === "/limits" || action === "/reserve") setMessage(t("saved"));
+        else if (action) setMessage("");
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
+          setStatus(undefined);
+          return;
+        }
+        setMessage(error instanceof ApiError && error.status === 409 ? error.message : t("failed"));
+      } finally {
+        if (active.current === controller) {
+          active.current = null;
+          setBusy(false);
+        }
       }
-      const result = await response.json();
-      if (!response.ok) {
-        setMessage(response.status === 409 ? result.detail : "操作失败，请检查网关后刷新状态。");
-        return;
-      }
-      setStatus(result);
-      if (action === "/start") setName("");
-      setMessage(action === "/sync" ? "模型已同步" : "");
-    } catch {
-      if (!controller.signal.aborted) setMessage("无法连接本机网关，请刷新状态。");
-    } finally {
-      if (active.current === controller) {
-        active.current = null;
-        setBusy(false);
-      }
-    }
-  }, []);
+    },
+    [t],
+  );
 
   useEffect(() => {
-    void request();
+    const initial = window.setTimeout(() => void request(), 0);
     return () => {
+      window.clearTimeout(initial);
       active.current?.abort();
       active.current = null;
     };
@@ -76,33 +98,103 @@ export default function SubscriptionPanel() {
   const waiting = job?.state === "waiting" || job?.state === "starting";
   const publishing = job?.state === "publishing";
   useEffect(() => {
-    if (!waiting && !publishing) return;
-    const timer = window.setInterval(() => void request(), 2000);
+    const timer = window.setInterval(() => void request(), waiting || publishing ? 2000 : 60000);
     return () => window.clearInterval(timer);
   }, [request, waiting, publishing]);
 
+  function saveLimits(event: FormEvent<HTMLFormElement>, id: string) {
+    event.preventDefault();
+    const limits = Object.fromEntries(
+      Array.from(new FormData(event.currentTarget), ([key, value]) => [key, Number(value)]),
+    );
+    void request("/limits", { id, limits });
+  }
+
+  const canAdd = !waiting && !publishing && job?.state !== "retry";
   if (!status) return null;
   return (
-    <section aria-label="订阅授权" className="flex min-w-0 flex-col gap-3 p-2 text-sm">
+    <section aria-label={t("title")} className="flex min-w-0 flex-col gap-3 p-2 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto text-base font-semibold">订阅授权</h2>
+        <h2 className="mr-auto text-base font-semibold">{t("title")}</h2>
         <Button variant="outline" disabled={busy} onClick={() => request("/refresh")}>
-          刷新状态
+          {t("refresh")}
         </Button>
         <Button variant="outline" disabled={busy || publishing} onClick={() => request("/sync")}>
-          同步模型
+          {t("sync")}
         </Button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-muted-foreground">{t("info")}</span>
+        {status.reserve_available && (
+          <label className="flex items-center gap-2">
+            <Switch
+              checked={status.reserve_on_limit}
+              disabled={busy}
+              onCheckedChange={(enabled) => void request("/reserve", { enabled })}
+            />
+            {t("paid")}
+          </label>
+        )}
       </div>
       <ul className="divide-y border-y">
         {status.subscriptions.map((item) => (
-          <li key={item.models.join(",") + item.name} className="flex flex-wrap justify-between gap-2 py-3">
+          <li key={item.id} className="flex flex-wrap justify-between gap-2 py-3">
             <div className="min-w-0 break-words">
               <strong>{item.name}</strong> · {item.detail}
+              {item.usage_state !== "ok" && (
+                <strong className="ml-2 text-amber-800 dark:text-amber-300">
+                  {item.usage_state === "limited" ? t("limited") : t("paused")}
+                </strong>
+              )}
               <p className="text-muted-foreground">{item.models.join(" · ")}</p>
             </div>
             <div className="text-muted-foreground tabular-nums">
-              <p>到期时间 {timestamp(item.expires)}</p>
-              <p>最近使用 {timestamp(item.last_used)}</p>
+              <p>
+                {t("expire")} {timestamp(item.expires)}
+              </p>
+              <p>
+                {t("last")} {timestamp(item.last_used)}
+              </p>
+            </div>
+            <div className="w-full">
+              {item.usage.length > 0 && (
+                <form
+                  className="flex flex-wrap items-center gap-x-6 gap-y-2 pb-1"
+                  aria-label={t("form", { name: item.name })}
+                  onSubmit={(event) => saveLimits(event, item.id)}
+                >
+                  {item.usage.map(({ seconds, used, limit }) => (
+                    <div key={seconds} className="flex flex-wrap items-center gap-2 tabular-nums">
+                      <span>
+                        {duration(seconds)} {t("used", { value: used === null ? "—" : used + "%" })}
+                      </span>
+                      <label className="flex items-center gap-1">
+                        {t("limit")}
+                        <Input
+                          key={limit}
+                          type="number"
+                          inputMode="numeric"
+                          min={1}
+                          max={100}
+                          required
+                          name={String(seconds)}
+                          defaultValue={limit}
+                          className="w-20"
+                          aria-label={item.name + " " + duration(seconds) + " " + t("limit")}
+                        />
+                        %
+                      </label>
+                    </div>
+                  ))}
+                  <Button type="submit" variant="outline" disabled={busy}>
+                    {t("save")}
+                  </Button>
+                </form>
+              )}
+              <p className="text-muted-foreground">
+                {item.usage_updated ? t("updated", { time: timestamp(item.usage_updated) }) : t("pending")}
+                {item.usage_failed && " · " + t("error")}
+              </p>
             </div>
           </li>
         ))}
@@ -121,23 +213,23 @@ export default function SubscriptionPanel() {
                 target="_blank"
                 rel="noreferrer"
               >
-                打开设备授权页
+                {t("open")}
               </a>
             </>
           )}
           {waiting && (
             <Button variant="outline" disabled={busy} onClick={() => request("/cancel", { id: job.id })}>
-              取消授权
+              {t("cancel")}
             </Button>
           )}
           {job.state === "retry" && (
             <Button disabled={busy} onClick={() => request("/retry", { id: job.id })}>
-              重试注册
+              {t("retry")}
             </Button>
           )}
         </div>
       )}
-      {!waiting && !publishing && job?.state !== "retry" && (
+      {canAdd && (
         <form
           className="flex flex-wrap gap-2"
           onSubmit={(event) => {
@@ -147,14 +239,14 @@ export default function SubscriptionPanel() {
         >
           <Input
             className="max-w-xs"
-            aria-label="订阅名称"
-            placeholder="ChatGPT 订阅名称"
+            aria-label={t("name")}
+            placeholder={t("placeholder")}
             maxLength={48}
             value={name}
             onChange={(event) => setName(event.target.value)}
           />
           <Button type="submit" disabled={busy || !name.trim()}>
-            新增订阅
+            {t("add")}
           </Button>
         </form>
       )}

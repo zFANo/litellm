@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import priced_router_model_id
+from litellm.proxy.common_utils.subscription_usage import SubscriptionUsage
 from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
@@ -32,10 +34,13 @@ def deployment_id(data: Mapping[str, object]) -> str:
 
 class SubscriptionFallback(CustomLogger):
     def __init__(
-        self, lines: tuple[Line, ...], port: int | Literal["openai"], clock: Callable[[], float] = time.monotonic
+        self, lines: tuple[Line, ...], port: int | Literal["openai"] | None, clock: Callable[[], float] = time.monotonic
     ) -> None:
         super().__init__()
-        if port == "openai":
+        self.usage: SubscriptionUsage | None = None
+        if port is None:
+            self.destination = None
+        elif port == "openai":
             self.destination = "https://api.openai.com/v1"
         elif type(port) is int and 1 <= port <= 65535:
             self.destination = f"http://127.0.0.1:{port}/v1"
@@ -54,11 +59,38 @@ class SubscriptionFallback(CustomLogger):
 
     def ready(self, slug: str) -> bool:
         now: Final = self.clock()
-        return all(self.limited_until.get(f"{PREFIX}{slug}-pro-{plan}", 0) > now for plan in (200, 100))
+        for plan in (200, 100):
+            state = self.usage.state(f"chatgpt-pro-{plan}") if self.usage else "ok"
+            if state == "limited":
+                if not self.usage or not self.usage.settings.reserve_on_limit:
+                    return False
+            elif state == "paused" or self.limited_until.get(f"{PREFIX}{slug}-pro-{plan}", 0) <= now:
+                return False
+        return self.destination is not None
+
+    def paused(self, identifier: str, params: Mapping[str, object]) -> bool:
+        if not self.usage:
+            return False
+        if identifier.startswith("local-subscription-"):
+            account: Final = identifier.removeprefix("local-subscription-")
+            if self.usage.state(account) != "ok":
+                return True
+        if identifier.startswith(PREFIX):
+            for plan in (200, 100):
+                if identifier.endswith(f"-pro-{plan}") and self.usage.state(f"chatgpt-pro-{plan}") != "ok":
+                    return True
+        path: Final = params.get("chatgpt_auth_file")
+        return bool(
+            path and any(str(file) == path and self.usage.state(key) != "ok" for key, file in self.usage.paths.items())
+        )
 
     def allowed(
         self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None = None
     ) -> bool:
+        if self.paused(identifier, params):
+            return False
+        if self.destination is None:
+            return params.get("api_base") != DISABLED_BASE and "-reserve-api-" not in identifier
         route: Final = self.routes.get(identifier)
         if route is None:
             return (
@@ -180,9 +212,13 @@ def mount(app: FastAPI, guard: SubscriptionFallback) -> None:
             litellm.logging_callback_manager.add_litellm_callback(guard)
             if guard not in litellm.callbacks:
                 raise RuntimeError("Subscription fallback guard unavailable")
+            worker: Final = asyncio.create_task(guard.usage.run()) if guard.usage else None
             try:
                 yield state
             finally:
+                if worker:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
                 guard.publish({})
                 litellm.logging_callback_manager.remove_callback_from_list_by_object(
                     litellm.callbacks, guard, require_self=False

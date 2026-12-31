@@ -25,6 +25,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helpe
 from litellm.proxy.common_utils.local_catalog import sources, validate_local_catalog
 from litellm.proxy.common_utils.local_subscriptions import registrations
 from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE
+from litellm.proxy.common_utils.subscription_usage import SETTINGS, Settings
 
 HOST: Final = "127.0.0.1"
 SERVICE: Final = "pro-subscriptions-postgres"
@@ -80,6 +81,10 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
         **{name: private / name for name in (*AUTH, *PASSWORDS)},
         **{name: home / name for name in CONFIGS},
     }
+    limits: Final = private / SETTINGS
+    if limits.exists() or limits.is_symlink():
+        Settings.model_validate_json(read_private(limits))
+        paths[SETTINGS] = limits
     for identifier in registrations(private):
         folder: Final = Path("subscriptions") / identifier
         for filename in ("registration.json", "auth.json", "auth.refresh.json"):
@@ -102,6 +107,7 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
             ".gateway-token",
             "desktop-key",
             "messages-key",
+            SETTINGS,
         ):
             require(not modes[name] & 0o077 and bool(read_private(path).strip()), "Invalid private input")
         files[name] = base64.b64encode(path.read_bytes()).decode()

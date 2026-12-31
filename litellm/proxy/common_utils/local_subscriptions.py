@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
 from litellm.proxy.common_utils import local_catalog as catalog
+from litellm.proxy.common_utils.subscription_usage import Settings, SubscriptionUsage
 
 JOB_ID = re.compile(r"[0-9a-f]{24}\Z")
 AUTHORIZATION_SECONDS = 15 * 60
@@ -204,8 +205,11 @@ class Onboarding:
         self.job: Authorization | None = None
         self.last_login: dict[str, float] = {}
         self.checked: dict[Path, tuple[int, str]] = {}
-        for route in routes(dsn, private)[2:]:
-            oauth.register_file_authenticator(ManagedAuthenticator(route.path))
+        self.usage = SubscriptionUsage(private)
+        for route in routes(dsn, private):
+            self.usage.register(route.path)
+            if route.path.parent.parent == self.directory:
+                oauth.register_file_authenticator(ManagedAuthenticator(route.path))
 
     async def status(self, route: Route, refresh: bool):
         expires = None
@@ -232,7 +236,14 @@ class Onboarding:
             detail = "需要重新授权" if exc.response.status_code == 401 else "暂时无法验证"
         except Exception:
             detail = "暂时无法验证"
-        return dict(name=route.name, models=route.models, expires=expires, last_used=route.used, detail=detail)
+        return dict(
+            name=route.name,
+            models=route.models,
+            expires=expires,
+            last_used=route.used,
+            detail=detail,
+            **self.usage.status(route.path.parent.name),
+        )
 
     def current(self, owner):
         if self.job and self.job.owner == owner:
@@ -419,6 +430,9 @@ class Onboarding:
                 alias = subscription_alias(model, job.id)
                 identifier = f"local-subscription-{job.id}"
                 oauth.register_file_authenticator(auth)
+                self.usage.register(source.parent / "auth.json")
+                async with httpx.AsyncClient(trust_env=False, timeout=8) as usage_client:
+                    await self.usage.poll(usage_client, job.id)
                 await asyncio.to_thread(self.insert, job, model, alias, identifier, tokens, before)
                 if identifier not in await catalog.reload_catalog(tokens):
                     raise OnboardingError("等待网关加载路由。")
@@ -448,11 +462,13 @@ def mount(
     port: int,
     lock: asyncio.Lock,
     sync: Callable[[bool], Awaitable[dict[str, object]]],
-) -> None:
+    reserve_available: bool,
+) -> SubscriptionUsage:
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     onboarding = Onboarding(dsn, private, port, lock)
+    usage = onboarding.usage
     origin = f"http://127.0.0.1:{port}"
 
     async def owner(request: Request):
@@ -503,14 +519,22 @@ def mount(
         try:
             if action == "sync":
                 await sync(True)
-            elif action in ("start", "cancel", "retry"):
+            elif action == "refresh":
+                await usage.refresh()
+            elif action in ("start", "cancel", "retry", "limits", "reserve"):
                 try:
                     body = await request.json()
                 except ValueError:
                     raise HTTPException(400) from None
                 if not isinstance(body, dict):
                     raise HTTPException(400)
-                if action == "start":
+                if action == "limits":
+                    usage.configure(body)
+                elif action == "reserve":
+                    if not reserve_available or set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+                        raise HTTPException(400)
+                    usage.save(Settings(accounts=usage.settings.accounts, reserve_on_limit=body["enabled"]))
+                elif action == "start":
                     if not isinstance(body.get("name"), str):
                         raise HTTPException(400)
                     onboarding.start(user, "chatgpt", body["name"])
@@ -522,13 +546,23 @@ def mount(
                         onboarding.cancel(current)
                     else:
                         onboarding.retry(current)
-            elif action not in ("", "refresh"):
+            elif action:
                 raise HTTPException(404)
+        except ValueError:
+            raise HTTPException(400, "Invalid subscription settings") from None
         except OnboardingError as exc:
             raise HTTPException(409, str(exc)) from None
         rows = await asyncio.to_thread(routes, dsn, private)
         statuses = await asyncio.gather(*(onboarding.status(row, action == "refresh") for row in rows))
         job = onboarding.current(user)
         return JSONResponse(
-            {"subscriptions": statuses, "job": job.public() if job else None}, headers={"Cache-Control": "no-store"}
+            {
+                "subscriptions": statuses,
+                "job": job.public() if job else None,
+                "reserve_available": reserve_available,
+                "reserve_on_limit": usage.settings.reserve_on_limit,
+            },
+            headers={"Cache-Control": "no-store"},
         )
+
+    return usage

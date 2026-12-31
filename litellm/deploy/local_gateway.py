@@ -185,6 +185,12 @@ def main() -> None:
     os.environ.update(PYTHON_DOTENV_DISABLED="1", LITELLM_LOCAL_MODEL_COST_MAP="True", LITELLM_TELEMETRY="False")
     for name in ("OPENAI_API_KEY", "OPENAI_API_KEY_SECOND", "DATABASE_URL", "DIRECT_URL"):
         os.environ.pop(name, None)
+    if not args.migrate_only and not args.catalog_sources:
+        from litellm.proxy.common_utils.subscription_usage import SETTINGS
+
+        limits: Final = args.private / SETTINGS
+        if limits.exists() or limits.is_symlink():
+            raise SystemExit("Saved subscription limits require --catalog-sources and --desktop-default")
     try:
         environment(args.private, args.master_key_file)
         ensure_database(args)

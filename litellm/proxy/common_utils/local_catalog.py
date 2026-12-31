@@ -552,8 +552,6 @@ def register_catalog(
         if destination is not None
         else None
     )
-    if guard:
-        mount(app, guard)
 
     @app.post("/local/catalog/sync", include_in_schema=False)
     async def sync(request: Request, apply: bool = False) -> dict[str, object]:
@@ -584,4 +582,6 @@ def register_catalog(
 
     from litellm.proxy.common_utils import local_subscriptions
 
-    local_subscriptions.mount(app, dsn, private.absolute(), port, lock, run_sync)
+    policy: Final = guard or SubscriptionFallback((), None)
+    policy.usage = local_subscriptions.mount(app, dsn, private.absolute(), port, lock, run_sync, guard is not None)
+    mount(app, policy)
