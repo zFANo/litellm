@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.local_catalog import sources, validate_local_catalog
+from litellm.proxy.common_utils.local_pricing import PRICE_FILE, PriceTable
 from litellm.proxy.common_utils.local_subscriptions import registrations
 from litellm.proxy.common_utils.subscription_routes import DISABLED_BASE, PLANS, auth_file
 from litellm.proxy.common_utils.subscription_usage import SETTINGS, Settings
@@ -82,6 +83,10 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
         **{name: private / name for name in (*AUTH, *PASSWORDS)},
         **{name: home / name for name in CONFIGS},
     }
+    pricing: Final = private / PRICE_FILE
+    if pricing.exists() or pricing.is_symlink():
+        PriceTable.model_validate_json(read_private(pricing))
+        paths[PRICE_FILE] = pricing
     limits: Final = private / SETTINGS
     if limits.exists() or limits.is_symlink():
         Settings.model_validate_json(read_private(limits))
@@ -115,6 +120,7 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
                 ".gateway-token",
                 "desktop-key",
                 "messages-key",
+                PRICE_FILE,
                 SETTINGS,
             )
         ):

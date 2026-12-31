@@ -13,6 +13,7 @@ from litellm.llms.chatgpt.authenticator import get_cached_authenticator
 from litellm.llms.chatgpt.common_utils import get_chatgpt_default_headers
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _replace, read_private
 from litellm.proxy.common_utils.api_credit import ApiCredits, Credit
+from litellm.proxy.common_utils.local_pricing import LocalPricing
 from litellm.proxy.common_utils.provider_cache import Observation, cached, query
 
 Percent = Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
@@ -64,6 +65,7 @@ class Usage(BaseModel, frozen=True, strict=True):
 
 class SubscriptionUsage:
     def __init__(self, private: Path):
+        self.pricing: LocalPricing | None = None
         self.path = private / SETTINGS
         self.settings = (
             Settings.model_validate_json(read_private(self.path))
@@ -172,6 +174,8 @@ class SubscriptionUsage:
     async def run(self) -> None:
         while True:
             await self.refresh()
+            if self.pricing:
+                await self.pricing.refresh()
             await asyncio.sleep(300)
             if self.api:
                 await self.api.reconcile()

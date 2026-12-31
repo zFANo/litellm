@@ -35,6 +35,7 @@ class PatchModelRequest(updateDeployment):
 
 
 class ModelGroupInfoProxy(ModelGroupInfo):
+    local_pricing: Mapping[str, object] | None = None
     supports_background_chat: bool = Field(
         default=False, description="Whether cache-backed background Responses runs are enabled for this model group"
     )

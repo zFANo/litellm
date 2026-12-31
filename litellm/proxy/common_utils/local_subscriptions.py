@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
 from litellm.proxy.common_utils import local_catalog as catalog
+from litellm.proxy.common_utils.local_pricing import LocalPricing
 from litellm.proxy.common_utils.subscription_routes import JOB_ID, PLANS, auth_file, subscription_account
 from litellm.proxy.common_utils.subscription_usage import LimitsChanged, SubscriptionUsage
 
@@ -477,6 +478,9 @@ def mount(
     from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 
     usage = onboarding.usage
+    pricing = LocalPricing(onboarding.private)
+    usage.pricing = pricing
+    app.state.local_pricing = pricing
     origin = f"http://127.0.0.1:{onboarding.port}"
 
     async def owner(request: Request):
@@ -527,9 +531,10 @@ def mount(
         try:
             if action == "sync":
                 await sync(True)
+                pricing.catalog(proxy_server.llm_router.registry().names())
             elif action == "refresh":
                 await usage.refresh()
-            elif action in ("start", "cancel", "retry", "limits", "reserve", "credit"):
+            elif action in ("start", "cancel", "retry", "limits", "reserve", "credit", "pricing"):
                 try:
                     body = await request.json()
                 except ValueError:
@@ -538,6 +543,10 @@ def mount(
                     raise HTTPException(400)
                 if action == "limits":
                     usage.configure(body)
+                elif action == "pricing":
+                    if not pricing.edit(body):
+                        raise HTTPException(409, "Model pricing changed")
+                    return JSONResponse({"saved": True})
                 elif action == "credit":
                     if not usage.api or not usage.api.reset(body):
                         raise HTTPException(409, "API credential or balance changed")

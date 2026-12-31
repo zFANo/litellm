@@ -126,7 +126,10 @@ class ApiCredits:
         return True
 
     def settle(self, call: object, deployment: object, cost: object) -> None:
-        amount: Final = money(cost)
+        # Match PostgreSQL spend::numeric at 15 significant digits, including an exact final debit.
+        amount: Final = (
+            Decimal(format(cost, ".15g")) if isinstance(cost, float) and 0 <= cost < float("inf") else money(cost)
+        )
         if not isinstance(call, str) or not isinstance(deployment, str) or amount is None:
             return
         for key, credit in self.usage.settings.credits.items():

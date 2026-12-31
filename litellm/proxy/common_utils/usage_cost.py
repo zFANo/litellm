@@ -195,10 +195,14 @@ def entry(row: Spend, rates: Mapping[str, object], source: str) -> tuple[object,
     rate: Final = as_str_mapping(rates.get(model)) or {}
     counts: Final = quantities(row)
     suffix: Final = "_above_272k_tokens" if row.prompt > 272000 else ""
-    parts: Final = {
-        name: Part(counts[name] if counts else None, money(rate.get(field + suffix))) for name, field in FIELDS.items()
-    }
     breakdown: Final = as_str_mapping(row.breakdown) or {}
+    snapshot: Final = as_str_mapping(breakdown.get("local_token_rates"))
+    parts: Final = {
+        name: Part(
+            counts[name] if counts else None, money(snapshot.get(name) if snapshot else rate.get(field + suffix))
+        )
+        for name, field in FIELDS.items()
+    }
     tier: Final = breakdown.get("service_tier")
     spend: Final = money(row.spend)
     pending: Final[str | None]
@@ -224,7 +228,7 @@ def entry(row: Spend, rates: Mapping[str, object], source: str) -> tuple[object,
         row.output,
         parts["cached"].tokens,
         bool(suffix),
-        source,
+        "LiteLLM billed rates" if snapshot else source,
         Jsonb({k: v.record() for k, v in parts.items()}),
         amount,
         spend if row.provider == "openai" else None,

@@ -8535,6 +8535,30 @@
     }
   },
   "aiHub": {
+    "rates": {
+      "invalid": "Enter a non-negative price with up to 9 digits on each side of the decimal point.",
+      "title": "USD per million tokens",
+      "input": "Input",
+      "cached": "Cache read",
+      "output": "Output",
+      "standard": "Up to 272,000 input tokens",
+      "long": "Over 272,000 input tokens",
+      "api": "API Key credit · Standard rates",
+      "subscription": "Subscription estimate · Standard API rates",
+      "shared": "Both {{model}} and {{model}}-api use these rates until you restore automatic pricing.",
+      "bundled": "Bundled rates",
+      "manual": "Manual override",
+      "official": "LiteLLM price list",
+      "updated": "Last synced {{time}}",
+      "failed": "Sync failed. Previous prices are in effect.",
+      "missing": "Unpriced",
+      "edit": "Override prices",
+      "reset": "Restore automatic prices",
+      "save": "Save prices",
+      "cancel": "Cancel",
+      "conflict": "Prices changed. Refresh the page before saving.",
+      "error": "Could not confirm the update. Refresh to check prices."
+    },
     "publicModelHub": {
       "copiedToClipboard": "Copied to clipboard!",
       "serviceUnavailable": "Service unavailable",

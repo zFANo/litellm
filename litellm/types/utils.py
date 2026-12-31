@@ -4009,6 +4009,7 @@ class CostBreakdown(TypedDict, total=False):
     from ``optional_params``, which no log record carries.
     """
 
+    local_token_rates: dict[str, float]
     customer_margin_percent: ReadOnly[float]
     customer_margin_amount: ReadOnly[float]
     service_tier: str | None

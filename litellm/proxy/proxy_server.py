@@ -19945,6 +19945,12 @@ def get_model_group_info(
             )
             model_groups.append(model_group_info)
 
+    pricing = getattr(app.state, "local_pricing", None)
+    if pricing is not None:
+        for group in model_groups:
+            for key, value in pricing.info(group.model_group).items():
+                setattr(group, key, value)
+
     ## check for public model groups
     if litellm.public_model_groups is not None:
         for mg in model_groups:

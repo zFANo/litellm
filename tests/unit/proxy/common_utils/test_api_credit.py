@@ -124,3 +124,12 @@ def test_only_the_upstream_call_is_pending(credits: ApiCredits, bridge: CallType
     assert not guard.allowed(model, None, params)
     with pytest.raises(PermissionError):
         asyncio.run(guard.async_pre_call_deployment_hook(params, bridge))
+
+
+def test_float_tail_cannot_keep_exhausted_key_available(credits: ApiCredits) -> None:
+    params: Final = {"litellm_credential_name": "first", "litellm_call_id": "long"}
+    assert credits.reset(config(credits, "1.903807"))
+    assert credits.allowed("manual", params, send=True)
+    credits.settle("long", "manual", 1.9038069999999998)
+    assert Decimal(str(credits.status()[0]["remaining"])) == 0
+    assert not credits.allowed("manual", params)

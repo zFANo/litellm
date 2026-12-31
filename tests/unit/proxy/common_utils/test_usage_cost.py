@@ -122,3 +122,11 @@ def test_missing_or_invalid_price_only_blocks_nonzero_quantities() -> None:
     assert entry(row, rates, "fixture")[12] == 310
     assert entry(BASE, rates, "fixture")[12] is None
     assert entry(row, {}, "fixture")[12] is None
+
+
+def test_ledger_replays_billed_rates_after_price_changes() -> None:
+    snapshot = {"input": 2, "cached": 1, "write": 3, "write12": 7, "output": 11}
+    row = replace(BASE, breakdown={"local_token_rates": snapshot})
+    result = entry(row, {}, "newer rates")
+    assert result[12] == 50 * 2 + 30 + 15 * 3 + 5 * 7 + 10 * 11
+    assert result[14] is None

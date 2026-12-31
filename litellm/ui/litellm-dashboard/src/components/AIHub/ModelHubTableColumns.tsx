@@ -24,7 +24,10 @@ import { formatModelModeLabel, ProviderLogo } from "./ModelHubProviders";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import type { DeploymentPricing } from "@/components/molecules/models/deploymentPricing";
 
+import type { LocalPricing } from "./ModelPricing";
+
 export interface ModelHubData {
+  local_pricing?: LocalPricing | null;
   model_group: string;
   providers: string[];
   max_input_tokens?: number;
@@ -229,6 +232,16 @@ export const getModelHubTableColumns = ({
       },
       cell: ({ row }) => {
         const model = row.original;
+        if (model.local_pricing) {
+          const { per_million: values, source } = model.local_pricing;
+          return (
+            <div className="space-y-0.5 text-xs tabular-nums">
+              <div>{values[0] == null ? i18n.t("aiHub.rates.missing") : "$" + values[0]}</div>
+              <div className="text-muted-foreground">{values[2] == null ? "—" : "$" + values[2]}</div>
+              {source === "manual" && <div className="text-muted-foreground">{i18n.t("aiHub.rates.manual")}</div>}
+            </div>
+          );
+        }
         return (
           <div className="flex flex-col gap-0.5 text-xs tabular-nums">
             <span>{model.input_cost_per_token ? formatCost(model.input_cost_per_token) : "-"}</span>

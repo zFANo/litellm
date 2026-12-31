@@ -221,6 +221,10 @@ def mount(app: FastAPI, guard: SubscriptionFallback) -> None:
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[object]:
         async with original(application) as state:
+            if guard.usage and guard.usage.pricing:
+                from litellm.proxy import proxy_server
+
+                guard.usage.pricing.catalog(proxy_server.llm_router.registry().names())
             if guard.usage and guard.usage.api:
                 await guard.usage.api.reconcile()
             litellm.logging_callback_manager.add_litellm_callback(guard)

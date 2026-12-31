@@ -8254,6 +8254,30 @@
     }
   },
   "aiHub": {
+    "rates": {
+      "invalid": "请输入非负价格，整数和小数部分各最多 9 位。",
+      "title": "美元 / 百万 Token",
+      "input": "输入",
+      "cached": "缓存读取",
+      "output": "输出",
+      "standard": "输入不超过 272,000 Token",
+      "long": "输入超过 272,000 Token",
+      "api": "API Key 额度扣减 · 标准费率",
+      "subscription": "订阅等值估价 · API 标准费率",
+      "shared": "保存后，{{model}} 和 {{model}}-api 共用手动价格，直到恢复自动定价。",
+      "bundled": "内置价格",
+      "manual": "手动覆盖",
+      "official": "LiteLLM 官方价格表",
+      "updated": "上次同步 {{time}}",
+      "failed": "同步失败，继续使用上次有效价格。",
+      "missing": "缺少价格",
+      "edit": "手动改价",
+      "reset": "恢复自动定价",
+      "save": "保存价格",
+      "cancel": "取消",
+      "conflict": "价格已变动，请刷新页面后重新设置。",
+      "error": "无法确认保存结果，请刷新页面核对。"
+    },
     "publicModelHub": {
       "copiedToClipboard": "已复制到剪贴板！",
       "serviceUnavailable": "服务不可用",

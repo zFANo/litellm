@@ -8,6 +8,7 @@ import MakeAgentPublicForm from "@/components/AIHub/forms/MakeAgentPublicForm";
 import MakeMCPPublicForm from "@/components/AIHub/forms/MakeMCPPublicForm";
 import MakeModelPublicForm from "@/components/AIHub/forms/MakeModelPublicForm";
 import { getMCPHubTableColumns, MCPServerData } from "@/components/AIHub/MCPHubTableColumns";
+import { ModelPricing } from "./ModelPricing";
 import { getModelHubTableColumns, ModelHubData } from "@/components/AIHub/ModelHubTableColumns";
 import { modelUsageExample } from "@/components/AIHub/modelUsageExample";
 import UsefulLinksManagement from "@/components/AIHub/UsefulLinksManagement";
@@ -375,6 +376,13 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
   const formatCost = (cost: number) => {
     return `$${(cost * 1_000_000).toFixed(2)}`;
   };
+
+  async function refreshPrices() {
+    if (!accessToken) return;
+    const { data } = await modelHubCall(accessToken);
+    setModelHubData(data);
+    setSelectedModel((current) => data.find((row: ModelHubData) => row.model_group === current?.model_group) ?? null);
+  }
 
   const handleMakePublicSuccess = () => {
     // Refresh the model hub data after successful public operation
@@ -750,7 +758,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
       {/* Model Details Modal */}
       <Dialog open={isModalVisible} onOpenChange={(open) => !open && handleCancel()}>
         <DialogContent
-          className={`${isChat ? "chat-theme chat-model-hub-dialog " : ""}max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[1000px]`}
+          className={`${isChat ? "chat-theme chat-model-hub-dialog " : ""}max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto p-4 sm:max-w-[min(1000px,calc(100%-2rem))] sm:p-6`}
         >
           <DialogHeader>
             <DialogTitle>
@@ -758,7 +766,7 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
             </DialogTitle>
           </DialogHeader>
           {selectedModel && (
-            <div className="space-y-6">
+            <div className="min-w-0 space-y-6 [overflow-wrap:anywhere]">
               {/* Model Overview */}
               <div>
                 <p className="text-lg font-semibold mb-4">{t("aiHub.modelHubTable.modelDialog.overview")}</p>
@@ -812,28 +820,42 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                         t("aiHub.modelHubTable.modelDialog.notSpecified")}
                     </p>
                   </div>
-                  <div>
-                    <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.inputCost")}</p>
-                    <p>
-                      {selectedModel.input_cost_per_token
-                        ? formatCost(selectedModel.input_cost_per_token)
-                        : t("aiHub.modelHubTable.modelDialog.notSpecified")}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.outputCost")}</p>
-                    <p>
-                      {selectedModel.output_cost_per_token
-                        ? formatCost(selectedModel.output_cost_per_token)
-                        : t("aiHub.modelHubTable.modelDialog.notSpecified")}
-                    </p>
-                  </div>
+                  {!selectedModel.local_pricing && (
+                    <>
+                      <div>
+                        <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.inputCost")}</p>
+                        <p>
+                          {selectedModel.input_cost_per_token
+                            ? formatCost(selectedModel.input_cost_per_token)
+                            : t("aiHub.modelHubTable.modelDialog.notSpecified")}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="font-medium">{t("aiHub.modelHubTable.modelDialog.outputCost")}</p>
+                        <p>
+                          {selectedModel.output_cost_per_token
+                            ? formatCost(selectedModel.output_cost_per_token)
+                            : t("aiHub.modelHubTable.modelDialog.notSpecified")}
+                        </p>
+                      </div>
+                    </>
+                  )}
                 </div>
-                <DeploymentPricingBreakdown
-                  className="mt-4"
-                  deployments={selectedModel.deployment_pricing}
-                  heading={<p className="font-medium">{t("aiHub.modelHubTable.modelDialog.pricingByDeployment")}</p>}
-                />
+                {selectedModel.local_pricing ? (
+                  <ModelPricing
+                    key={selectedModel.local_pricing.revision}
+                    pricing={selectedModel.local_pricing}
+                    manualRoute={selectedModel.model_group.endsWith("-api")}
+                    canEdit={canModify && window.location.hostname === "127.0.0.1"}
+                    refresh={refreshPrices}
+                  />
+                ) : (
+                  <DeploymentPricingBreakdown
+                    className="mt-4"
+                    deployments={selectedModel.deployment_pricing}
+                    heading={<p className="font-medium">{t("aiHub.modelHubTable.modelDialog.pricingByDeployment")}</p>}
+                  />
+                )}
               </div>
 
               {/* Capabilities */}

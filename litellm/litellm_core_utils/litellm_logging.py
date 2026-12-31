@@ -3179,6 +3179,16 @@ class Logging(LiteLLMLoggingBaseClass):
             data_residency=data_residency,
             vertex_location=vertex_location,
         )
+        if billed_token_rates is not None and os.environ.get("LITELLM_LOCAL_CATALOG_ORDER") == "1":
+            self.cost_breakdown["local_token_rates"] = {
+                "input": billed_token_rates.input_cost_per_token,
+                "cached": billed_token_rates.cache_read_input_token_cost,
+                "write": billed_token_rates.cache_creation_input_token_cost,
+                "write12": billed_token_rates.cache_creation_input_token_cost_by_ttl.get(
+                    "12hr", billed_token_rates.cache_creation_input_token_cost
+                ),
+                "output": billed_token_rates.output_cost_per_token,
+            }
         if input_cost is not None:
             self.cost_breakdown["input_cost"] = input_cost
         if output_cost is not None:
