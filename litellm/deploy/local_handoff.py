@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, read_private
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.local_catalog import sources, validate_local_catalog
+from litellm.proxy.common_utils.local_subscriptions import registrations
 from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE
 
 HOST: Final = "127.0.0.1"
@@ -69,11 +70,6 @@ def write(path: Path, content: bytes) -> None:
 def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], dict[str, int]]:
     service: Final = root / SERVICE
     private: Final = service / "private"
-    subscriptions: Final = private / "subscriptions"
-    require(
-        not subscriptions.is_symlink() and not (subscriptions.exists() and any(subscriptions.iterdir())),
-        "Independent registrations require a separate migration",
-    )
     paths: Final = {
         ".gateway-token": root / ".gateway-token",
         "desktop-key": private / ("desktop-key" if candidate else "codex-gateway.key"),
@@ -84,6 +80,13 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
         **{name: private / name for name in (*AUTH, *PASSWORDS)},
         **{name: home / name for name in CONFIGS},
     }
+    for identifier in registrations(private):
+        folder: Final = Path("subscriptions") / identifier
+        for filename in ("registration.json", "auth.json", "auth.refresh.json"):
+            relative: Final = folder / filename
+            source_file: Final = private / relative
+            if filename != "auth.refresh.json" or source_file.exists() or source_file.is_symlink():
+                paths[str(relative)] = source_file
     files: Final[dict[str, str]] = {}
     modes: Final[dict[str, int]] = {}
     for name, path in paths.items():
@@ -93,7 +96,13 @@ def collect(root: Path, home: Path, candidate: bool) -> tuple[dict[str, str], di
             "Unsafe snapshot input",
         )
         modes[name] = stat.S_IMODE(info.st_mode)
-        if name in (*AUTH, *PASSWORDS, ".gateway-token", "desktop-key", "messages-key"):
+        if name.startswith("subscriptions/") or name in (
+            *AUTH,
+            *PASSWORDS,
+            ".gateway-token",
+            "desktop-key",
+            "messages-key",
+        ):
             require(not modes[name] & 0o077 and bool(read_private(path).strip()), "Invalid private input")
         files[name] = base64.b64encode(path.read_bytes()).decode()
     return files, modes
@@ -261,12 +270,13 @@ def rebind(db: psycopg.Connection, archive: Archive, service: Path, default: str
     before: Final = sources(source, archive.private)
     target: Final = sources(source.with_suffix(".next"), private)
     db.execute('LOCK TABLE "LiteLLM_ProxyModelTable" IN ACCESS EXCLUSIVE MODE')
-    routes: Final = validate_local_catalog(db, before, private, default, legacy=not archive.candidate)
-    paths: Final = {a.value: b.value for a, b in zip(before, target, strict=True) if a.binding == "chatgpt_auth_file"}
+    routes: Final = validate_local_catalog(
+        db, before, private, default, legacy=not archive.candidate, bound_private=archive.private
+    )
     for identifier, route in routes.items():
         if "chatgpt_auth_file" in route.params:
             field = "chatgpt_auth_file"
-            value = paths[str(route.params[field])]
+            value = str(private / Path(str(route.params[field])).relative_to(archive.private))
         elif not route.alias.endswith("-api"):
             field = "api_base"
             value = DISABLED_BASE

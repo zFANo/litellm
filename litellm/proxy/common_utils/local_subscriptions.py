@@ -11,12 +11,14 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Final, Literal
 
 import httpx
 import jwt
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, Field
 
 from litellm.llms.chatgpt import authenticator as oauth
 from litellm.llms.chatgpt.managed_auth import ManagedAuthenticator, _expiry, _replace, read_private
@@ -35,6 +37,81 @@ class OnboardingError(Exception):
 
 class InvalidSubscription(OnboardingError):
     pass
+
+
+class Registration(BaseModel, frozen=True, strict=True):
+    owner: str = Field(min_length=1)
+    provider: Literal["chatgpt"]
+    name: str = Field(min_length=1, max_length=48)
+    model: str | None
+    complete: bool = False
+    alias: str | None = None
+
+
+def subscription_alias(model: str, job_id: str) -> str:
+    return f"{model}-sub-{job_id[:12]}"
+
+
+def check_directory(folder: Path) -> None:
+    info: Final = folder.lstat()
+    if folder.is_symlink() or not folder.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError("Unsafe subscription directory")
+
+
+def registrations(private: Path) -> dict[str, Registration]:
+    directory: Final = private / "subscriptions"
+    result: Final[dict[str, Registration]] = {}
+    if not directory.exists() and not directory.is_symlink():
+        return result
+    check_directory(directory)
+    for folder in directory.iterdir():
+        check_directory(folder)
+        if not JOB_ID.fullmatch(folder.name):
+            raise catalog.Conflict("Invalid subscription directory")
+        files: Final = {path.name for path in folder.iterdir()}
+        if not files - {"auth.lock"}:
+            continue
+        if not {"registration.json", "auth.json"} <= files or files - {
+            "auth.json",
+            "registration.json",
+            "auth.lock",
+            "auth.refresh.json",
+        }:
+            raise catalog.Conflict("Incomplete subscription files")
+        saved: Final = Registration.model_validate_json(read_private(folder / "registration.json"))
+        if saved.model is not None and saved.model not in MODEL_PREFERENCE:
+            raise catalog.Conflict("Unexpected subscription model")
+        if saved.complete:
+            if not saved.model or saved.alias != subscription_alias(saved.model, folder.name):
+                raise catalog.Conflict("Subscription alias mismatch")
+        elif saved.alias is not None:
+            raise catalog.Conflict("Unexpected pending alias")
+        result[folder.name] = saved
+    return result
+
+
+def registered_deployments(private: Path, bound_private: Path, active: dict[str, str]) -> dict[str, catalog.Deployment]:
+    saved: Final = registrations(private)
+    routes: Final[dict[str, catalog.Deployment]] = {}
+    if not saved:
+        return routes
+    accounts: Final = {ManagedAuthenticator(private / f"chatgpt-pro-{plan}/auth.json").account for plan in (200, 100)}
+    for job_id, record in saved.items():
+        identifier: Final = f"local-subscription-{job_id}"
+        relative: Final = Path("subscriptions") / job_id / "auth.json"
+        account: Final = ManagedAuthenticator(private / relative).account
+        # A failed publication can leave the registration pending on either side of the DB commit.
+        if not record.complete and identifier not in active:
+            continue
+        if not record.model or account in accounts:
+            raise catalog.Conflict("Invalid or duplicate subscription account")
+        accounts.add(account)
+        routes[identifier] = catalog.Deployment(
+            subscription_alias(record.model, job_id),
+            f"{record.name}（ChatGPT 订阅）",
+            {"model": "chatgpt/" + record.model, "chatgpt_auth_file": str(bound_private / relative)},
+        )
+    return routes
 
 
 def pending_routes(directory: Path):
@@ -339,7 +416,7 @@ class Onboarding:
                     _replace(source, saved)
                 if model not in MODEL_PREFERENCE:
                     raise OnboardingError("无法识别的模型。")
-                alias = f"{model}-sub-{job.id[:12]}"
+                alias = subscription_alias(model, job.id)
                 identifier = f"local-subscription-{job.id}"
                 oauth.register_file_authenticator(auth)
                 await asyncio.to_thread(self.insert, job, model, alias, identifier, tokens, before)

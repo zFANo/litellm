@@ -269,12 +269,19 @@ def inventory(
         if (
             not route.params.keys() <= decoded.keys()
             or any(k not in expected or expected[k] != v for k, v in decoded.items())
-            or type(decoded.get("order")) is not int
+            or ("order" in route.params and type(decoded.get("order")) is not int)
             or info.get("id", identifier) != identifier
             or not isinstance(info.get("display_name"), str)
         ):
             raise Conflict("Deployment binding or order changed")
         existing.add(identifier)
+        if identifier.startswith("local-subscription-") and (
+            info.get("local_subscription_id") != identifier.removeprefix("local-subscription-")
+            or info.get("local_subscription_provider") != "chatgpt"
+            or info.get("display_name") != route.label
+            or info.get("subscription_label") != route.label.removesuffix("（ChatGPT 订阅）")
+        ):
+            raise Conflict("Subscription metadata mismatch")
         if info["display_name"] != route.label:
             labels[identifier] = info["display_name"]
     return owned, sorted(routes.keys() - existing), labels
@@ -459,8 +466,16 @@ async def synchronize(
 
 
 def validate_local_catalog(
-    db: psycopg.Connection, lines: tuple[Line, ...], private: Path, default: str, *, legacy: bool = False
+    db: psycopg.Connection,
+    lines: tuple[Line, ...],
+    private: Path,
+    default: str,
+    *,
+    legacy: bool = False,
+    bound_private: Path | None = None,
 ) -> dict[str, Deployment]:
+    from litellm.proxy.common_utils.local_subscriptions import registered_deployments
+
     active: Final = dict(
         db.execute("""SELECT model_id,model_name FROM "LiteLLM_ProxyModelTable" WHERE blocked IS NOT TRUE FOR SHARE""")
     )
@@ -468,6 +483,11 @@ def validate_local_catalog(
     if not MESSAGES.issubset(models) or any(not SLUG.fullmatch(slug) or slug.endswith("-api") for slug in models):
         raise Conflict("Unexpected local catalog")
     routes: Final = deployments(lines, models, reserves=True)
+    independent: Final = registered_deployments(private, bound_private or private.absolute(), active)
+    aliases: Final = {route.alias for route in independent.values()}
+    if len(aliases) != len(independent) or aliases.intersection(route.alias for route in routes.values()):
+        raise Conflict("Subscription alias collision")
+    routes.update(independent)
     if active != {identifier: route.alias for identifier, route in routes.items()}:
         raise Conflict("Incomplete local deployment set")
     if legacy:
@@ -492,7 +512,10 @@ def restore_guard(
     guard: Final = SubscriptionFallback(lines, port)
     with connect(dsn) as db:
         if port == "openai":
-            guard.publish(validate_local_catalog(db, lines, private, default))
+            verified: Final = validate_local_catalog(db, lines, private, default)
+            guard.publish(
+                {identifier: route for identifier, route in verified.items() if identifier.startswith(PREFIX)}
+            )
             return guard
         if db.execute("""SELECT to_regclass('"LiteLLM_ProxyModelTable"')""").fetchone()[0]:
             models: Final = dict(
