@@ -153,7 +153,7 @@ class ApiCredits:
                 rows: Final = await db.execute(
                     """
                     SELECT metadata->>'litellm_call_id',model_id,spend::numeric
-                    FROM "LiteLLM_SpendLogs" WHERE custom_llm_provider='openai'
+                    FROM "LiteLLM_SpendLogs" WHERE custom_llm_provider <> 'chatgpt'
                     AND metadata->>'litellm_call_id'=ANY(%s) AND spend>0""",
                     (pending,),
                 )

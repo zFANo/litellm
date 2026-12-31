@@ -531,7 +531,6 @@ def mount(
         try:
             if action == "sync":
                 await sync(True)
-                pricing.catalog(proxy_server.llm_router.registry().names())
             elif action == "refresh":
                 await usage.refresh()
             elif action in ("start", "cancel", "retry", "limits", "reserve", "credit", "pricing"):

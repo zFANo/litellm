@@ -8,7 +8,7 @@ import MakeAgentPublicForm from "@/components/AIHub/forms/MakeAgentPublicForm";
 import MakeMCPPublicForm from "@/components/AIHub/forms/MakeMCPPublicForm";
 import MakeModelPublicForm from "@/components/AIHub/forms/MakeModelPublicForm";
 import { getMCPHubTableColumns, MCPServerData } from "@/components/AIHub/MCPHubTableColumns";
-import { ModelPricing } from "./ModelPricing";
+import { ModelPricing, pricingRows } from "./ModelPricing";
 import { getModelHubTableColumns, ModelHubData } from "@/components/AIHub/ModelHubTableColumns";
 import { modelUsageExample } from "@/components/AIHub/modelUsageExample";
 import UsefulLinksManagement from "@/components/AIHub/UsefulLinksManagement";
@@ -842,13 +842,17 @@ const ModelHubTable: React.FC<ModelHubTableProps> = ({
                   )}
                 </div>
                 {selectedModel.local_pricing ? (
-                  <ModelPricing
-                    key={selectedModel.local_pricing.revision}
-                    pricing={selectedModel.local_pricing}
-                    manualRoute={selectedModel.model_group.endsWith("-api")}
-                    canEdit={canModify && window.location.hostname === "127.0.0.1"}
-                    refresh={refreshPrices}
-                  />
+                  pricingRows(selectedModel.local_pricing).map((pricing) => (
+                    <ModelPricing
+                      key={pricing.revision}
+                      pricing={pricing}
+                      manualRoute={
+                        selectedModel.model_group.endsWith("-api") || !selectedModel.providers.includes("chatgpt")
+                      }
+                      canEdit={canModify && window.location.hostname === "127.0.0.1"}
+                      refresh={refreshPrices}
+                    />
+                  ))
                 ) : (
                   <DeploymentPricingBreakdown
                     className="mt-4"

@@ -133,3 +133,20 @@ def test_float_tail_cannot_keep_exhausted_key_available(credits: ApiCredits) -> 
     credits.settle("long", "manual", 1.9038069999999998)
     assert Decimal(str(credits.status()[0]["remaining"])) == 0
     assert not credits.allowed("manual", params)
+
+
+def test_direct_chat_debits_named_key_for_non_openai_provider(credits: ApiCredits) -> None:
+    guard: Final = SubscriptionFallback((), None)
+    guard.usage = credits.usage
+    assert credits.reset(config(credits))
+    params: Final = {
+        "model": "cerebras/test",
+        "model_info": {"id": "direct-chat"},
+        "litellm_credential_name": "first",
+        "litellm_call_id": "chat",
+    }
+    asyncio.run(guard.async_pre_call_deployment_hook(params, CallTypes.acompletion))
+    credits.logged(
+        {"litellm_call_id": "chat", "standard_logging_object": {"model_id": "direct-chat", "response_cost": 0.2}}
+    )
+    assert credits.status()[0]["remaining"] == "0.10"

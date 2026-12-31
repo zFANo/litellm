@@ -171,7 +171,11 @@ class SubscriptionFallback(CustomLogger):
                 raise PermissionError("Reserve destination unavailable")
             if call_type != CallTypes.aresponses:
                 raise PermissionError("Unsupported reserve operation")
-        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, kwargs, send=not bridge):
+        # Only the local Responses bridge records the inner request instead of the outer chat call.
+        bridged: Final = bridge and (
+            identifier.startswith(PREFIX) or str(kwargs.get("model", "")).startswith("openai/responses/")
+        )
+        if self.usage and self.usage.api and not self.usage.api.allowed(identifier, kwargs, send=not bridged):
             raise PermissionError("API credit unavailable")
         if reserve and not bridge:
             return {**kwargs, "api_base": self.destination}
@@ -224,7 +228,7 @@ def mount(app: FastAPI, guard: SubscriptionFallback) -> None:
             if guard.usage and guard.usage.pricing:
                 from litellm.proxy import proxy_server
 
-                guard.usage.pricing.catalog(proxy_server.llm_router.registry().names())
+                guard.usage.pricing.catalog(proxy_server.llm_router.registry().deployments())
             if guard.usage and guard.usage.api:
                 await guard.usage.api.reconcile()
             litellm.logging_callback_manager.add_litellm_callback(guard)

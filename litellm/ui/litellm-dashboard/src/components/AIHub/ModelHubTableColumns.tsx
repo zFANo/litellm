@@ -24,10 +24,10 @@ import { formatModelModeLabel, ProviderLogo } from "./ModelHubProviders";
 import { getProviderLogoAndName } from "@/components/provider_info_helpers";
 import type { DeploymentPricing } from "@/components/molecules/models/deploymentPricing";
 
-import type { LocalPricing } from "./ModelPricing";
+import { type GroupPricing, pricingRows } from "./ModelPricing";
 
 export interface ModelHubData {
-  local_pricing?: LocalPricing | null;
+  local_pricing?: GroupPricing | null;
   model_group: string;
   providers: string[];
   max_input_tokens?: number;
@@ -233,12 +233,21 @@ export const getModelHubTableColumns = ({
       cell: ({ row }) => {
         const model = row.original;
         if (model.local_pricing) {
-          const { per_million: values, source } = model.local_pricing;
           return (
-            <div className="space-y-0.5 text-xs tabular-nums">
-              <div>{values[0] == null ? i18n.t("aiHub.rates.missing") : "$" + values[0]}</div>
-              <div className="text-muted-foreground">{values[2] == null ? "—" : "$" + values[2]}</div>
-              {source === "manual" && <div className="text-muted-foreground">{i18n.t("aiHub.rates.manual")}</div>}
+            <div className="space-y-2 text-xs tabular-nums">
+              {pricingRows(model.local_pricing).map(
+                ({ provider, model: slug, per_million: values, source, revision }) => (
+                  <div key={revision} className="space-y-0.5">
+                    <div className="font-medium break-all">
+                      {provider}
+                      {slug !== model.model_group.replace(/-api$/, "") && "/" + slug}
+                    </div>
+                    <div>{values[0] == null ? "—" : "$" + values[0]}</div>
+                    <div className="text-muted-foreground">{values[2] == null ? "—" : "$" + values[2]}</div>
+                    <div className="text-muted-foreground">{i18n.t(`aiHub.rates.${source}`)}</div>
+                  </div>
+                ),
+              )}
             </div>
           );
         }

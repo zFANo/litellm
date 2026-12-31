@@ -7,12 +7,20 @@ import { ApiError, createApiClient } from "@/lib/http/client";
 const client = createApiClient({ getBaseUrl: () => "", fetchImpl: globalThis.fetch });
 
 export interface LocalPricing {
+  provider: string;
   model: string;
   revision: string;
-  source: "bundled" | "official" | "manual";
+  source: "bundled" | "official" | "manual" | "missing";
   updated: number;
   failed: boolean;
+  can_reset: boolean;
   per_million: (number | null)[];
+}
+
+export type GroupPricing = LocalPricing | { quotes: LocalPricing[] };
+
+export function pricingRows(pricing: GroupPricing) {
+  return "quotes" in pricing ? pricing.quotes : [pricing];
 }
 
 interface Props {
@@ -45,7 +53,12 @@ export function ModelPricing({ pricing, manualRoute, canEdit, refresh }: Props) 
     try {
       await client.request("POST", "/local/subscriptions/pricing", {
         headers: { "X-Gateway-View": "dashboard" },
-        body: { model: pricing.model, revision: pricing.revision, per_million: reset ? null : values.map(Number) },
+        body: {
+          provider: pricing.provider,
+          model: pricing.model,
+          revision: pricing.revision,
+          per_million: reset ? null : values.map(Number),
+        },
         redirect: "error",
       });
       await refresh();
@@ -64,6 +77,9 @@ export function ModelPricing({ pricing, manualRoute, canEdit, refresh }: Props) 
         <span className="text-sm text-muted-foreground">{t(`aiHub.rates.${pricing.source}`)}</span>
       </div>
       <p className="text-sm text-muted-foreground">
+        <span className="block break-all font-medium text-foreground">
+          {pricing.provider}/{pricing.model}
+        </span>
         {manualRoute ? t("aiHub.rates.api") : t("aiHub.rates.subscription")}
       </p>
       {tiers.map((tier, row) => (
@@ -103,10 +119,12 @@ export function ModelPricing({ pricing, manualRoute, canEdit, refresh }: Props) 
       )}
       {pricing.failed && (
         <p role="status" className="text-sm">
-          {t("aiHub.rates.failed")}
+          {pricing.updated ? t("aiHub.rates.failed") : t("aiHub.rates.unavailable")}
         </p>
       )}
-      {editing && <p className="text-sm">{t("aiHub.rates.shared", { model: pricing.model })}</p>}
+      {editing && (
+        <p className="text-sm">{t("aiHub.rates.shared", { provider: pricing.provider, model: pricing.model })}</p>
+      )}
       {editing && !valid && (
         <p role="alert" className="text-sm text-destructive">
           {t("aiHub.rates.invalid")}
@@ -133,7 +151,7 @@ export function ModelPricing({ pricing, manualRoute, canEdit, refresh }: Props) 
               <Button type="button" variant="outline" disabled={busy} onClick={() => setEditing(true)}>
                 {t("aiHub.rates.edit")}
               </Button>
-              {pricing.source === "manual" && (
+              {pricing.source === "manual" && pricing.can_reset && (
                 <Button type="button" variant="outline" disabled={busy} onClick={() => void save(true)}>
                   {t("aiHub.rates.reset")}
                 </Button>

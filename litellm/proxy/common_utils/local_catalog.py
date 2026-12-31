@@ -605,6 +605,10 @@ def register_catalog(
             # A disconnected caller must not abandon a committing database thread before publication.
             async def publish() -> dict[str, object]:
                 result: Final = await synchronize(dsn, path, private, default, port, apply, guard)
+                if apply and onboarding.usage.pricing:
+                    from litellm.proxy import proxy_server
+
+                    onboarding.usage.pricing.catalog(proxy_server.llm_router.registry().deployments())
                 if apply and result["desktop_before"] != result["desktop_after"]:
                     async with onboarding.status_lock:
                         onboarding.checked_at = float("-inf")
