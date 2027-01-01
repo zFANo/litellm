@@ -9,6 +9,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Final
 from uuid import uuid4
 
 import aiohttp
@@ -121,9 +122,8 @@ async def sse(stream):
 
 async def fail(ws, status, code, message):
     LOG.warning("ws %s %s", status, code)
-    error_type = "invalid_request_error" if status < 500 else "server_error"
-    if status == 429:
-        error_type = "rate_limit_error"
+    default_type: Final = "invalid_request_error" if status < 500 else "server_error"
+    error_type: Final = "rate_limit_error" if status == 429 else default_type
     await ws.send_json(
         {
             "type": "error",

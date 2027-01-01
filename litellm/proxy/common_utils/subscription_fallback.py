@@ -45,15 +45,16 @@ class SubscriptionRequest:
     warned: bool = False
 
     def observe(self, chunk: object, now: float) -> None:
-        kind = getattr(chunk, "type", "")
+        kind: Final = getattr(chunk, "type", "")
         if not isinstance(kind, str) or self.warned:
             return
-        if kind in ("response.output_item.added", "response.output_item.done"):
-            reasoning = getattr(getattr(chunk, "item", None), "type", "") == "reasoning"
-        elif kind in ("response.created", "response.in_progress", "response.queued"):
+        if kind in ("response.created", "response.in_progress", "response.queued"):
             return
-        else:
-            reasoning = kind.startswith("response.reasoning")
+        reasoning: Final = (
+            getattr(getattr(chunk, "item", None), "type", "") == "reasoning"
+            if kind in ("response.output_item.added", "response.output_item.done")
+            else kind.startswith("response.reasoning")
+        )
         if not reasoning:
             self.reasoning_since = None
         elif self.reasoning_since is None:
@@ -69,8 +70,8 @@ subscription_request: Final[ContextVar[SubscriptionRequest | None]] = ContextVar
 
 
 def failure_status(error: Exception) -> int | None:
-    cause = getattr(error, "original_exception", None) or error
-    status = getattr(cause, "status_code", None)
+    cause: Final = getattr(error, "original_exception", None) or error
+    status: Final = getattr(cause, "status_code", None)
     if isinstance(cause, (TimeoutError, httpx.TimeoutException, litellm.Timeout)) or status in (408, 504):
         return 504
     if isinstance(cause, (ConnectionClosed, httpx.TransportError, litellm.APIConnectionError)) or (
@@ -113,8 +114,8 @@ class SubscriptionFallback(CustomLogger):
         self.routes: Mapping[str, Deployment] = {}
         self.aliases: frozenset[str] = frozenset()
         self.limited_until: dict[str, float] = {}
-        self.failed_once: set[str] = set()
-        self.isolated_until: dict[str, float] = {}
+        self.failed_once: set[str] = set()  # mutable-ok: per-route streaks change on every outcome
+        self.isolated_until: dict[str, float] = {}  # mutable-ok: expire individual routes on lookup
 
     def publish(self, routes: Mapping[str, Deployment]) -> None:
         self.routes = routes
@@ -130,7 +131,7 @@ class SubscriptionFallback(CustomLogger):
         return False
 
     def record_failure(self, identifier: str, error: Exception) -> int | None:
-        status = failure_status(error)
+        status: Final = failure_status(error)
         if status is None:
             self.failed_once.discard(identifier)
         elif not self.isolated(identifier):
@@ -229,15 +230,16 @@ class SubscriptionFallback(CustomLogger):
         request_kwargs: dict[str, object] | None = None,
         parent_otel_span: object = None,
     ) -> list[dict[str, object]]:
-        eligible = [
+        eligible: Final = [
             row
             for row in healthy_deployments
             if self.allowed(deployment_id(row), model, as_str_mapping(row.get("litellm_params")) or {})
         ]
-        request = subscription_request.get()
-        if request and not eligible and not request.failure:
-            if any(self.isolated(deployment_id(row)) for row in healthy_deployments):
-                request.failure = 503
+        request: Final = subscription_request.get()
+        if eligible or not request or request.failure:
+            return eligible
+        if any(self.isolated(deployment_id(row)) for row in healthy_deployments):
+            request.failure = 503
         return eligible
 
     async def async_pre_call_deployment_hook(
@@ -259,7 +261,7 @@ class SubscriptionFallback(CustomLogger):
         if route and "chatgpt_auth_file" in route.params:
             # Retrying a previously limited subscription invalidates stale evidence even on cancellation.
             self.limited_until.pop(identifier, None)
-        request = subscription_request.get()
+        request: Final = subscription_request.get()
         if request and call_type == CallTypes.aresponses:
             request.active = identifier if subscription_account(identifier) else ""
             request.reasoning_since = None
@@ -289,27 +291,27 @@ class SubscriptionFallback(CustomLogger):
     async_log_failure_event = async_log_success_event
 
     async def async_post_call_streaming_deployment_hook(
-        self, request_data: dict[str, object], response_chunk: object, call_type: CallTypes | None
+        self, request_data: Mapping[str, object], response_chunk: object, call_type: CallTypes | None
     ) -> None:
-        request = subscription_request.get()
+        request: Final = subscription_request.get()
         if request and request.active and call_type in (CallTypes.responses, CallTypes.aresponses):
             request.observe(response_chunk, self.clock())
 
     async def async_post_call_failure_hook(
         self,
-        request_data: dict[str, object],
+        request_data: Mapping[str, object],
         original_exception: Exception,
         user_api_key_dict: object,
         traceback_str: str | None = None,
     ) -> HTTPException | None:
-        request = subscription_request.get()
+        request: Final = subscription_request.get()
         if request is None:
             return None
         if isinstance(original_exception, (RouterRateLimitError, RouterRateLimitErrorBasic)):
             if request.failure:
                 return SubscriptionError(request.failure)
         elif request.active and failure_status(original_exception):
-            status = self.record_failure(request.active, original_exception)
+            status: Final = self.record_failure(request.active, original_exception)
             request.active = ""
             if status:
                 return SubscriptionError(status)
@@ -326,8 +328,8 @@ class SubscriptionFallback(CustomLogger):
         route: Final = self.routes.get(identifier)
         if not subscription_account(identifier) or call_type != CallTypes.aresponses:
             return
-        status = self.record_failure(identifier, exception)
-        request = subscription_request.get()
+        status: Final = self.record_failure(identifier, exception)
+        request: Final = subscription_request.get()
         if request:
             request.active = ""
             if status:

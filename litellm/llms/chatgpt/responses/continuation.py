@@ -93,6 +93,8 @@ class ResponseStream(httpx.AsyncByteStream):
                     output.append(event["item"])
                 if kind == "response.completed":
                     response = event["response"]
+                    if not isinstance(response, dict):
+                        raise ValueError("Invalid response.completed payload")
                     history = self.items + (response.get("output") or output)
                     if response.get("id") and len(history) > len(self.items):
                         self.sessions.save(self.key, self.socket, self.identity, response["id"], history)
@@ -109,7 +111,7 @@ class ResponseStream(httpx.AsyncByteStream):
             await self.socket.close()
 
 
-async def receive(socket: ClientConnection, timeout: float) -> dict:
+async def receive(socket: ClientConnection, timeout: float) -> dict[str, object]:  # mutable-ok: decoded JSON event
     async with asyncio.timeout(timeout):
         while True:
             event = json.loads(await socket.recv())
@@ -144,6 +146,16 @@ async def open_socket(url: str, headers: Mapping[str, str]) -> ClientConnection 
     except (OSError, InvalidHandshake):
         pass
     return None
+
+
+def _error_status(status: object, code: object, error_type: object) -> int:
+    if status:
+        return status if isinstance(status, int) and 400 <= status < 600 else 502
+    if code in ("rate_limit_exceeded", "usage_limit_reached"):
+        return 429
+    if code in ("server_error", "service_unavailable", "overloaded") or error_type == "server_error":
+        return 503
+    return 400
 
 
 async def post(
@@ -188,7 +200,7 @@ async def post(
         await socket.send(json.dumps(payload, ensure_ascii=False))
         request = httpx.Request("POST", url)
         try:
-            first = await receive(socket, seconds)
+            first: Final = await receive(socket, seconds)
         except TimeoutError as exc:
             raise httpx.HTTPStatusError(
                 "Subscription upstream read timed out",
@@ -196,7 +208,10 @@ async def post(
                 response=httpx.Response(504, request=request, text="Subscription upstream read timed out"),
             ) from exc
         if first.get("type") in ("error", "response.failed"):
-            error = first.get("response", first).get("error") or {}
+            from litellm.litellm_core_utils.core_helpers import as_str_mapping
+
+            response: Final = as_str_mapping(first.get("response")) or first
+            error: Final[Mapping[str, object]] = as_str_mapping(response.get("error")) or {}
             code = error.get("code")
             message = str(error.get("message", "")).lower()
             missing = code == "previous_response_id_not_found" or (
@@ -207,18 +222,7 @@ async def post(
             if "previous_response_id" in payload and missing:
                 await socket.close()
                 return None
-            status = first.get("status") or error.get("status")
-            if not status:
-                if code in ("rate_limit_exceeded", "usage_limit_reached"):
-                    status = 429
-                elif (
-                    code in ("server_error", "service_unavailable", "overloaded") or error.get("type") == "server_error"
-                ):
-                    status = 503
-                else:
-                    status = 400
-            if not isinstance(status, int) or not 400 <= status < 600:
-                status = 502
+            status: Final = _error_status(first.get("status") or error.get("status"), code, error.get("type"))
             httpx.Response(status, json={"error": error}, request=request).raise_for_status()
         return httpx.Response(
             200,

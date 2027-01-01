@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import re
 from pathlib import Path
+from typing import Final
 
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -30,7 +31,7 @@ class DesktopSessions:
             return await self.app(scope, lifecycle, send)
         if scope["type"] != "http" or scope["method"] != "POST":
             return await self.app(scope, receive, send)
-        state = subscription_request.set(SubscriptionRequest())
+        state: Final = subscription_request.set(SubscriptionRequest())
         try:
             await self._post(scope, receive, send)
         finally:
