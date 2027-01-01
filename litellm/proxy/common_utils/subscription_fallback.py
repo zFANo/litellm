@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, ClassVar, Final, Literal
+
+import httpx
+from fastapi import HTTPException
+from websockets.exceptions import ConnectionClosed
 
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
@@ -16,6 +23,7 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.litellm_logging import priced_router_model_id
 from litellm.proxy.common_utils.subscription_routes import DISABLED_BASE, PLANS, PREFIX, auth_file, subscription_account
 from litellm.proxy.common_utils.subscription_usage import SubscriptionUsage
+from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
 from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
@@ -24,6 +32,59 @@ if TYPE_CHECKING:
     from litellm.proxy.common_utils.local_catalog import Deployment, Line
 
 WINDOW_SECONDS: Final = 60
+ISOLATION_SECONDS: Final = 300
+REASONING_SECONDS: Final = 600
+logger: Final = logging.getLogger(__name__)
+
+
+@dataclass
+class SubscriptionRequest:
+    active: str = ""
+    failure: int | None = None
+    reasoning_since: float | None = None
+    warned: bool = False
+
+    def observe(self, chunk: object, now: float) -> None:
+        kind = getattr(chunk, "type", "")
+        if not isinstance(kind, str) or self.warned:
+            return
+        if kind in ("response.output_item.added", "response.output_item.done"):
+            reasoning = getattr(getattr(chunk, "item", None), "type", "") == "reasoning"
+        elif kind in ("response.created", "response.in_progress", "response.queued"):
+            return
+        else:
+            reasoning = kind.startswith("response.reasoning")
+        if not reasoning:
+            self.reasoning_since = None
+        elif self.reasoning_since is None:
+            self.reasoning_since = now
+        elif now - self.reasoning_since >= REASONING_SECONDS:
+            self.warned = True
+            logger.warning(
+                "Subscription reasoning only deployment=%s seconds=%.1f", self.active, now - self.reasoning_since
+            )
+
+
+subscription_request: Final[ContextVar[SubscriptionRequest | None]] = ContextVar("subscription_request", default=None)
+
+
+def failure_status(error: Exception) -> int | None:
+    cause = getattr(error, "original_exception", None) or error
+    status = getattr(cause, "status_code", None)
+    if isinstance(cause, (TimeoutError, httpx.TimeoutException, litellm.Timeout)) or status in (408, 504):
+        return 504
+    if isinstance(cause, (ConnectionClosed, httpx.TransportError, litellm.APIConnectionError)) or (
+        isinstance(status, int) and 500 <= status < 600
+    ):
+        return 503
+    return None
+
+
+class SubscriptionError(HTTPException):
+    def __init__(self, status: int) -> None:
+        self.code = "request_timeout" if status == 504 else "server_error"
+        self.message = "Subscription upstream read timed out" if status == 504 else "Subscription upstream unavailable"
+        super().__init__(status, self.message)
 
 
 def deployment_id(data: Mapping[str, object]) -> str:
@@ -52,11 +113,40 @@ class SubscriptionFallback(CustomLogger):
         self.routes: Mapping[str, Deployment] = {}
         self.aliases: frozenset[str] = frozenset()
         self.limited_until: dict[str, float] = {}
+        self.failed_once: set[str] = set()
+        self.isolated_until: dict[str, float] = {}
 
     def publish(self, routes: Mapping[str, Deployment]) -> None:
         self.routes = routes
         self.aliases = frozenset(route.alias for route in routes.values())
         self.limited_until = {key: end for key, end in self.limited_until.items() if key in routes}
+        self.failed_once.intersection_update(routes)
+        self.isolated_until = {key: end for key, end in self.isolated_until.items() if key in routes}
+
+    def isolated(self, identifier: str) -> bool:
+        if self.isolated_until.get(identifier, 0) > self.clock():
+            return True
+        self.isolated_until.pop(identifier, None)
+        return False
+
+    def record_failure(self, identifier: str, error: Exception) -> int | None:
+        status = failure_status(error)
+        if status is None:
+            self.failed_once.discard(identifier)
+        elif not self.isolated(identifier):
+            if identifier in self.failed_once:
+                self.failed_once.discard(identifier)
+                self.isolated_until[identifier] = self.clock() + ISOLATION_SECONDS
+            else:
+                self.failed_once.add(identifier)
+        logger.warning(
+            "Subscription failure deployment=%s error=%s status=%s isolated=%s",
+            identifier,
+            type(error).__name__,
+            status or getattr(error, "status_code", None),
+            identifier in self.isolated_until,
+        )
+        return status
 
     def ready(self, slug: str) -> bool:
         now: Final = self.clock()
@@ -90,7 +180,7 @@ class SubscriptionFallback(CustomLogger):
     def route_allowed(
         self, identifier: str, group: object, params: Mapping[str, object], call_type: CallTypes | None
     ) -> bool:
-        if self.paused(identifier, params):
+        if self.isolated(identifier) or self.paused(identifier, params):
             return False
         if self.destination is None:
             return params.get("api_base") != DISABLED_BASE and "-reserve-api-" not in identifier
@@ -139,11 +229,16 @@ class SubscriptionFallback(CustomLogger):
         request_kwargs: dict[str, object] | None = None,
         parent_otel_span: object = None,
     ) -> list[dict[str, object]]:
-        return [
+        eligible = [
             row
             for row in healthy_deployments
             if self.allowed(deployment_id(row), model, as_str_mapping(row.get("litellm_params")) or {})
         ]
+        request = subscription_request.get()
+        if request and not eligible and not request.failure:
+            if any(self.isolated(deployment_id(row)) for row in healthy_deployments):
+                request.failure = 503
+        return eligible
 
     async def async_pre_call_deployment_hook(
         self, kwargs: dict[str, object], call_type: CallTypes | None
@@ -164,6 +259,10 @@ class SubscriptionFallback(CustomLogger):
         if route and "chatgpt_auth_file" in route.params:
             # Retrying a previously limited subscription invalidates stale evidence even on cancellation.
             self.limited_until.pop(identifier, None)
+        request = subscription_request.get()
+        if request and call_type == CallTypes.aresponses:
+            request.active = identifier if subscription_account(identifier) else ""
+            request.reasoning_since = None
         reserve: Final = route is not None and route.params.get("api_base") == DISABLED_BASE
         bridge: Final = call_type in (CallTypes.anthropic_messages, CallTypes.acompletion)
         if reserve and not bridge:
@@ -189,6 +288,33 @@ class SubscriptionFallback(CustomLogger):
 
     async_log_failure_event = async_log_success_event
 
+    async def async_post_call_streaming_deployment_hook(
+        self, request_data: dict[str, object], response_chunk: object, call_type: CallTypes | None
+    ) -> None:
+        request = subscription_request.get()
+        if request and request.active and call_type in (CallTypes.responses, CallTypes.aresponses):
+            request.observe(response_chunk, self.clock())
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: object,
+        traceback_str: str | None = None,
+    ) -> HTTPException | None:
+        request = subscription_request.get()
+        if request is None:
+            return None
+        if isinstance(original_exception, (RouterRateLimitError, RouterRateLimitErrorBasic)):
+            if request.failure:
+                return SubscriptionError(request.failure)
+        elif request.active and failure_status(original_exception):
+            status = self.record_failure(request.active, original_exception)
+            request.active = ""
+            if status:
+                return SubscriptionError(status)
+        return None
+
     async def async_post_call_failure_deployment_hook(
         self,
         request_data: Mapping[str, object],
@@ -198,13 +324,23 @@ class SubscriptionFallback(CustomLogger):
     ) -> None:
         identifier: Final = deployment_id(request_data)
         route: Final = self.routes.get(identifier)
-        if route is None or "chatgpt_auth_file" not in route.params or call_type != CallTypes.aresponses:
+        if not subscription_account(identifier) or call_type != CallTypes.aresponses:
+            return
+        status = self.record_failure(identifier, exception)
+        request = subscription_request.get()
+        if request:
+            request.active = ""
+            if status:
+                request.failure = status
+        if route is None or "chatgpt_auth_file" not in route.params:
             return
         metadata: Final = (
             as_str_mapping(request_data.get("litellm_metadata")) or as_str_mapping(request_data.get("metadata")) or {}
         )
-        if getattr(exception, "status_code", None) == 429 and self.allowed(
-            identifier, metadata.get("model_group"), request_data
+        if (
+            not isinstance(exception, (RouterRateLimitError, RouterRateLimitErrorBasic))
+            and getattr(exception, "status_code", None) == 429
+            and self.allowed(identifier, metadata.get("model_group"), request_data)
         ):
             self.limited_until[identifier] = self.clock() + WINDOW_SECONDS
         else:
@@ -217,6 +353,7 @@ class SubscriptionFallback(CustomLogger):
         identifier: Final = deployment_id(request_data) or priced_router_model_id(request_data.get("litellm_params"))
         if identifier:
             self.limited_until.pop(identifier, None)
+            self.failed_once.discard(identifier)
 
 
 def mount(app: FastAPI, guard: SubscriptionFallback) -> None:

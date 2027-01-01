@@ -9,6 +9,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from litellm.llms.chatgpt.managed_auth import read_private
 from litellm.llms.chatgpt.responses.continuation import Sessions, current
+from litellm.proxy.common_utils.subscription_fallback import SubscriptionRequest, subscription_request
 
 
 class DesktopSessions:
@@ -27,7 +28,16 @@ class DesktopSessions:
                 return message
 
             return await self.app(scope, lifecycle, send)
-        if scope["type"] != "http" or scope["path"] != "/v1/responses" or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["method"] != "POST":
+            return await self.app(scope, receive, send)
+        state = subscription_request.set(SubscriptionRequest())
+        try:
+            await self._post(scope, receive, send)
+        finally:
+            subscription_request.reset(state)
+
+    async def _post(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["path"] != "/v1/responses":
             return await self.app(scope, receive, send)
         headers = Headers(scope=scope)
         key = headers.get("x-desktop-session", "")

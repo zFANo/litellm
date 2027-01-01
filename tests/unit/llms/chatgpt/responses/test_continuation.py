@@ -54,6 +54,25 @@ async def active(sockets):
 
 
 @pytest.mark.asyncio
+async def test_first_read_timeout_closes_socket_and_reports_timeout(active):
+    active[0].recv.side_effect = TimeoutError()
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await turn([QUESTION, CALL, ANSWER])
+    assert error.value.response.status_code == 504
+    active[0].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "status"), [("server_error", 503), ("rate_limit_exceeded", 429)])
+async def test_statusless_upstream_error(active, code, status):
+    active[0].recv.return_value = json.dumps({"type": "error", "error": {"code": code}})
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        await turn([QUESTION, CALL, ANSWER])
+    assert error.value.response.status_code == status
+    active[0].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_only_new_tool_result_crosses_the_socket(active):
     response = await turn([QUESTION, CALL, ANSWER])
     await response.aread()

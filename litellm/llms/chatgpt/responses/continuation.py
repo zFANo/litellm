@@ -186,8 +186,15 @@ async def post(
     seconds = (timeout.read if isinstance(timeout, httpx.Timeout) else timeout) or 600
     try:
         await socket.send(json.dumps(payload, ensure_ascii=False))
-        first = await receive(socket, seconds)
         request = httpx.Request("POST", url)
+        try:
+            first = await receive(socket, seconds)
+        except TimeoutError as exc:
+            raise httpx.HTTPStatusError(
+                "Subscription upstream read timed out",
+                request=request,
+                response=httpx.Response(504, request=request, text="Subscription upstream read timed out"),
+            ) from exc
         if first.get("type") in ("error", "response.failed"):
             error = first.get("response", first).get("error") or {}
             code = error.get("code")
@@ -200,11 +207,16 @@ async def post(
             if "previous_response_id" in payload and missing:
                 await socket.close()
                 return None
-            status = (
-                first.get("status")
-                or error.get("status")
-                or (429 if code in ("rate_limit_exceeded", "usage_limit_reached") else 400)
-            )
+            status = first.get("status") or error.get("status")
+            if not status:
+                if code in ("rate_limit_exceeded", "usage_limit_reached"):
+                    status = 429
+                elif (
+                    code in ("server_error", "service_unavailable", "overloaded") or error.get("type") == "server_error"
+                ):
+                    status = 503
+                else:
+                    status = 400
             if not isinstance(status, int) or not 400 <= status < 600:
                 status = 502
             httpx.Response(status, json={"error": error}, request=request).raise_for_status()

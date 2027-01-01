@@ -27,6 +27,7 @@ SCRIPTS: Final = (
 MODULES: Final = ("litellm", "litellm_proxy_extras", "litellm_enterprise")
 CODE: Final = (
     "litellm/proxy/utils.py",
+    "litellm/proxy/spend_tracking/spend_tracking_utils.py",
     "litellm/proxy/common_utils/api_credit.py",
     "litellm/proxy/common_utils/desktop_sessions.py",
     "litellm/proxy/common_utils/codex_model_catalog.py",

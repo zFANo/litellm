@@ -1,11 +1,22 @@
 import asyncio
+from types import SimpleNamespace
 from typing import Final
 
+import httpx
 import pytest
 
 from litellm.proxy.common_utils.local_catalog import Line, deployments
-from litellm.proxy.common_utils.subscription_fallback import DISABLED_BASE, PREFIX, SubscriptionFallback
-from litellm.types.utils import CallTypes
+from litellm.proxy.common_utils.subscription_fallback import (
+    DISABLED_BASE,
+    PREFIX,
+    SubscriptionFallback,
+    SubscriptionRequest,
+    failure_status,
+    subscription_request,
+)
+from litellm.proxy.spend_tracking.spend_tracking_utils import sanitize_error_information_for_spend_logs
+from litellm.types.router import RouterRateLimitError, RouterRateLimitErrorBasic
+from litellm.types.utils import CallTypes, StandardLoggingPayloadErrorInformation
 
 MODEL: Final = "example"
 OTHER: Final = "other"
@@ -48,6 +59,109 @@ def attempt(suffix: str, model: str = MODEL) -> dict[str, object]:
 
 def limited(guard: SubscriptionFallback, suffix: str, model: str = MODEL) -> None:
     asyncio.run(guard.async_post_call_failure_deployment_hook(attempt(suffix, model), Limited(), CallTypes.aresponses))
+
+
+@pytest.mark.asyncio
+async def test_isolation_is_per_model_and_account_and_expires() -> None:
+    clock = Clock()
+    guard = make_guard(clock)
+    first = attempt("pro-200")
+    second = attempt("pro-100")
+    other = attempt("pro-200", OTHER)
+
+    async def fail() -> None:
+        await guard.async_post_call_failure_deployment_hook(first, httpx.ReadTimeout("idle"), CallTypes.aresponses)
+
+    await fail()
+    await guard.async_post_call_success_deployment_hook(first, object(), CallTypes.responses)
+    await fail()
+    await guard.async_pre_call_deployment_hook(first, CallTypes.aresponses)
+    await fail()
+    guard.publish(ROUTES)
+    await guard.async_post_call_failure_deployment_hook(second, Limited(), CallTypes.aresponses)
+    assert not guard.ready(MODEL)
+    await guard.async_pre_call_deployment_hook(other, CallTypes.aresponses)
+    await guard.async_pre_call_deployment_hook(second, CallTypes.aresponses)
+    clock.now = 299
+    with pytest.raises(PermissionError):
+        await guard.async_pre_call_deployment_hook(first, CallTypes.aresponses)
+    clock.now = 300
+    await guard.async_pre_call_deployment_hook(first, CallTypes.aresponses)
+
+
+@pytest.mark.parametrize("exhausted", [RouterRateLimitError(MODEL, 5, True, []), RouterRateLimitErrorBasic(MODEL)])
+def test_router_exhaustion_cannot_unlock_reserves(exhausted: Exception) -> None:
+    guard = make_guard(Clock())
+    limited(guard, "pro-100")
+    asyncio.run(guard.async_post_call_failure_deployment_hook(attempt("pro-200"), exhausted, CallTypes.aresponses))
+    assert not guard.ready(MODEL)
+
+
+@pytest.mark.asyncio
+async def test_timeout_masked_by_router_is_scoped_to_one_request() -> None:
+    guard = make_guard(Clock())
+    exhausted = RouterRateLimitError(MODEL, 5, True, [])
+    raw: StandardLoggingPayloadErrorInformation = {"error_code": "429", "error_class": "RouterRateLimitError"}
+    token = subscription_request.set(SubscriptionRequest())
+    try:
+        await guard.async_post_call_failure_deployment_hook(attempt("pro-200"), TimeoutError(), CallTypes.aresponses)
+        await guard.async_post_call_failure_deployment_hook(attempt("pro-100"), Limited(), CallTypes.aresponses)
+        assert not guard.ready(MODEL)
+        logged = sanitize_error_information_for_spend_logs(raw, exhausted)
+        assert logged and logged["error_code"] == "504"
+        failure = await guard.async_post_call_failure_hook({}, exhausted, object())
+        assert failure and failure.status_code == 504
+    finally:
+        subscription_request.reset(token)
+    assert raw["error_code"] == "429"
+    assert sanitize_error_information_for_spend_logs(raw, exhausted) == raw
+    assert await guard.async_post_call_failure_hook({}, exhausted, object()) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [
+        (TimeoutError(), 504),
+        (httpx.ReadTimeout("idle"), 504),
+        (httpx.RemoteProtocolError("closed"), 503),
+        (Limited(), None),
+        (ValueError(), None),
+        (PermissionError(), None),
+    ],
+)
+def test_subscription_failure_classification(error: Exception, status: int | None) -> None:
+    assert failure_status(error) == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("progress", ["response.output_text.delta", "response.function_call_arguments.delta"])
+async def test_reasoning_only_warning_tracks_uninterrupted_time(
+    progress: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    clock = Clock()
+    guard = make_guard(clock)
+    token = subscription_request.set(SubscriptionRequest())
+    reasoning = SimpleNamespace(type="response.output_item.done", item=SimpleNamespace(type="reasoning"))
+
+    async def chunk(at: int, event: object) -> None:
+        clock.now = at
+        await guard.async_post_call_streaming_deployment_hook({}, event, CallTypes.responses)
+
+    try:
+        await guard.async_pre_call_deployment_hook(attempt("pro-200"), CallTypes.aresponses)
+        await chunk(0, reasoning)
+        await chunk(599, SimpleNamespace(type=progress))
+        await chunk(600, reasoning)
+        await chunk(900, SimpleNamespace(type="response.in_progress"))
+        await chunk(1199, reasoning)
+        assert "Subscription reasoning only" not in caplog.text
+        await chunk(1200, reasoning)
+        await chunk(1800, reasoning)
+        assert caplog.text.count("Subscription reasoning only") == 1
+        assert f"{PREFIX}{MODEL}-pro-200" in caplog.text
+        assert not guard.ready(MODEL)
+    finally:
+        subscription_request.reset(token)
 
 
 def test_classifier_subcall_uses_router_group_without_discarding_conflicts() -> None:

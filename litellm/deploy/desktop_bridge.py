@@ -121,12 +121,15 @@ async def sse(stream):
 
 async def fail(ws, status, code, message):
     LOG.warning("ws %s %s", status, code)
+    error_type = "invalid_request_error" if status < 500 else "server_error"
+    if status == 429:
+        error_type = "rate_limit_error"
     await ws.send_json(
         {
             "type": "error",
             "status": status,
             "error": {
-                "type": "invalid_request_error" if status < 500 else "server_error",
+                "type": error_type,
                 "code": code,
                 "message": message,
             },
@@ -177,6 +180,12 @@ async def respond(ws, session, body, history, request):
         request.app[CONFIG].gateway + "/v1/responses", json=body, headers=turn_headers, allow_redirects=False
     ) as res:
         if res.status != 200:
+            if res.status == 504:
+                return await fail(ws, 504, "request_timeout", "Upstream read timed out")
+            if res.status == 503:
+                return await fail(ws, 503, "service_unavailable", "Service unavailable")
+            if res.status == 429:
+                return await fail(ws, 429, "rate_limit_exceeded", "Rate limit exceeded")
             return await fail(ws, res.status, "gateway_error", f"LiteLLM returned HTTP {res.status}")
         async for event in sse(res.content):
             event_type = event.get("type")

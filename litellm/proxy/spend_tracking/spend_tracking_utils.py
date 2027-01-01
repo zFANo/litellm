@@ -1343,6 +1343,17 @@ def sanitize_error_information_for_spend_logs(
         else error_information
     )
     sanitized = cast(dict, {**persisted})
+    # The router logs an exhausted pick before the proxy's failure hook runs.
+    if sanitized.get("error_class") in ("RouterRateLimitError", "RouterRateLimitErrorBasic"):
+        from litellm.proxy.common_utils.subscription_fallback import SubscriptionError, subscription_request
+
+        request = subscription_request.get()
+        if request and request.failure:
+            error = SubscriptionError(request.failure)
+            sanitized.update(
+                error_code=str(error.status_code), error_class=type(error).__name__, error_message=error.message
+            )
+            sanitized.pop("error_rate_limit_category", None)
 
     if no_log or not stores_full_prompts_in_spend_logs(metadata):
         for field in ("error_message", "traceback"):
